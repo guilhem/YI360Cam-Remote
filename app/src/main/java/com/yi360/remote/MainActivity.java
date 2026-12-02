@@ -1,43 +1,479 @@
 package com.yi360.remote;
 
-import android.app.*;
-import android.os.*;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
-import android.view.*;
-import android.widget.*;
-import android.net.Uri;
-import android.webkit.WebView;
+import android.graphics.Typeface;
+import android.os.Bundle;
+import android.content.pm.PackageInfo;
+import android.os.Handler;
+import android.provider.Settings;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.GridLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.TextView;
+
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.rtsp.RtspMediaSource;
+import androidx.media3.ui.PlayerView;
+
 import org.json.JSONObject;
-import java.net.*;
-import java.io.*;
-import java.util.concurrent.*;
+
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.URI;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
-  final String HOST="192.168.42.1";
-  final ExecutorService worker=Executors.newSingleThreadExecutor();
-  TextView status; VideoView preview; Button recordButton; boolean recording=false;
-  int delay=0;
-  @Override public void onCreate(Bundle b){super.onCreate(b);
-    LinearLayout root=new LinearLayout(this);root.setOrientation(1);root.setPadding(18,18,18,18);root.setBackgroundColor(Color.rgb(18,22,30));
-    TextView title=new TextView(this);title.setText("YI 360 REMOTE");title.setTextSize(24);title.setTextColor(Color.WHITE);root.addView(title);
-    status=new TextView(this);status.setText("Connect phone to camera Wi-Fi (192.168.42.1)");status.setTextColor(Color.LTGRAY);root.addView(status);
-    preview=new VideoView(this);root.addView(preview,new LinearLayout.LayoutParams(-1,0,1));
-    Button stream=button("Start live preview");root.addView(stream);stream.setOnClickListener(v->startPreview());
-    Spinner timer=new Spinner(this);String[] opts={"No delay","5 seconds","10 seconds","30 seconds"};ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,opts);timer.setAdapter(adapter);root.addView(timer);
-    timer.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){public void onNothingSelected(android.widget.AdapterView<?> p){}public void onItemSelected(android.widget.AdapterView<?> p,View v,int pos,long id){delay=new int[]{0,5,10,30}[pos];}});
-    Button photo=button("TAKE PHOTO");root.addView(photo);photo.setOnClickListener(v->{status.setText("Photo in "+delay+" seconds...");new Handler(getMainLooper()).postDelayed(()->send(769,"Photo"),delay*1000L);});
-    recordButton=button("START VIDEO");root.addView(recordButton);recordButton.setOnClickListener(v->send(recording?514:513,recording?"Stop video":"Start video"));
-    Button gallery=button("Open camera gallery");root.addView(gallery);gallery.setOnClickListener(v->{WebView web=new WebView(this);web.getSettings().setJavaScriptEnabled(false);web.loadUrl("http://192.168.42.1/DCIM/");setContentView(web);});
-    setContentView(root);
-  }
-  Button button(String name){Button b=new Button(this);b.setText(name);return b;}
-  void startPreview(){status.setText("Opening RTSP preview...");preview.setVideoURI(Uri.parse("rtsp://192.168.42.1/live"));preview.setOnPreparedListener(mp->{mp.start();status.setText("Preview running");});preview.setOnErrorListener((mp,what,extra)->{status.setText("RTSP preview unsupported by this device/player ("+what+")");return true;});preview.start();}
-  void send(int cmd,String label){status.setText(label+"...");worker.execute(()->{String result="";try(Socket socket=new Socket()){socket.connect(new InetSocketAddress(HOST,7878),4000);socket.setSoTimeout(5000);InputStream in=socket.getInputStream();OutputStream out=socket.getOutputStream();
-    JSONObject auth=new JSONObject();auth.put("msg_id",257);auth.put("token",0);write(out,auth);JSONObject response=readFor(in,257);if(response.optInt("rval",-1)!=0)throw new IOException("Session refused: "+response);
-    JSONObject request=new JSONObject();request.put("msg_id",cmd);request.put("token",response.getInt("param"));write(out,request);JSONObject reply=readFor(in,cmd);if(reply.optInt("rval",-1)!=0)throw new IOException("Camera rejected command: "+reply);
-    result=label+" accepted";boolean next=cmd==513; if(cmd==513||cmd==514)runOnUiThread(()->{recording=next;recordButton.setText(next?"STOP VIDEO":"START VIDEO");});
-  }catch(Exception e){result="Error: "+e.getMessage();}String message=result;runOnUiThread(()->status.setText(message));});}
-  void write(OutputStream out,JSONObject obj)throws Exception{out.write((obj.toString()+"\n").getBytes("UTF-8"));out.flush();}
-  JSONObject readFor(InputStream in,int msgId)throws Exception{ByteArrayOutputStream line=new ByteArrayOutputStream();long end=System.currentTimeMillis()+5000;while(System.currentTimeMillis()<end){int ch=in.read();if(ch<0)throw new EOFException("Camera disconnected");if(ch==10){if(line.size()>0){JSONObject obj=new JSONObject(line.toString("UTF-8").trim());if(obj.optInt("msg_id",-1)==msgId)return obj;}line.reset();}else if(line.size()<16384)line.write(ch);}throw new IOException("No response for "+msgId);}
-  @Override protected void onDestroy(){worker.shutdownNow();preview.stopPlayback();super.onDestroy();}
+    private static final String HOST = "192.168.42.1";
+    private static final String BASE = "http://192.168.42.1/";
+    private static final String STREAM_URL = "rtsp://192.168.42.1/live";
+    private static final int WHITE = Color.WHITE;
+    private static final int MUTED = Color.rgb(187, 201, 224);
+    private static final int BACKGROUND = Color.rgb(15, 21, 32);
+    private final ExecutorService worker = Executors.newFixedThreadPool(3);
+    private final Handler mainHandler = new Handler(android.os.Looper.getMainLooper());
+    private LinearLayout root;
+    private TextView status;
+    private Button recordButton;
+    private PlayerView playerView;
+    private ExoPlayer player;
+    private boolean recording;
+    private boolean inGallery;
+    private int delay;
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        showControls();
+    }
+
+    private TextView label(String s, int size) {
+        TextView view = new TextView(this);
+        view.setText(s);
+        view.setTextColor(WHITE);
+        view.setTextSize(size);
+        view.setPadding(2, 8, 2, 8);
+        return view;
+    }
+
+    private Button button(String s) {
+        Button b = new Button(this);
+        b.setText(s);
+        b.setAllCaps(false);
+        return b;
+    }
+
+    private LinearLayout screen(String heading) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(22, 22, 22, 32);
+        layout.setBackgroundColor(BACKGROUND);
+        scroll.addView(layout);
+        setContentView(scroll);
+        TextView title = label(heading, 24);
+        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        layout.addView(title);
+        return layout;
+    }
+
+    private void showControls() {
+        inGallery = false;
+        root = screen("YI 360 REMOTE");
+        status = label("Connect to the YI camera Wi-Fi to begin", 14);
+        status.setTextColor(MUTED);
+        root.addView(status);
+
+        Button updates = button("Check for app updates");
+        root.addView(updates);
+        updates.setOnClickListener(v -> AppUpdater.checkForUpdate(this, status));
+        Button wifi = button("Connect to camera Wi-Fi");
+        root.addView(wifi);
+        wifi.setOnClickListener(v -> showWifiDialog());
+
+        root.addView(label("Live preview", 18));
+        playerView = new PlayerView(this);
+        playerView.setUseController(false);
+        playerView.setKeepScreenOn(true);
+        playerView.setBackgroundColor(Color.BLACK);
+        root.addView(playerView, new LinearLayout.LayoutParams(-1, dp(210)));
+        Button preview = button("Start live preview");
+        root.addView(preview);
+        preview.setOnClickListener(v -> {
+            if (player == null) {
+                startPreview();
+                preview.setText("Stop preview");
+            } else {
+                stopPreview();
+                preview.setText("Start live preview");
+                status.setText("Preview stopped");
+            }
+        });
+
+        root.addView(label("Photo delay", 16));
+        Spinner spinner = new Spinner(this);
+        String[] options = {"No delay", "5 seconds", "10 seconds", "30 seconds"};
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, options);
+        spinner.setAdapter(adapter);
+        root.addView(spinner);
+        spinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            public void onNothingSelected(android.widget.AdapterView<?> p) { }
+            public void onItemSelected(android.widget.AdapterView<?> p, View v, int position, long id) {
+                delay = new int[]{0, 5, 10, 30}[position];
+            }
+        });
+
+        Button photo = button("TAKE PHOTO");
+        root.addView(photo);
+        photo.setOnClickListener(v -> {
+            status.setText("Photo in " + delay + " seconds...");
+            mainHandler.postDelayed(() -> send(769, "Photo"), delay * 1000L);
+        });
+        recordButton = button(recording ? "STOP VIDEO" : "START VIDEO");
+        root.addView(recordButton);
+        recordButton.setOnClickListener(v -> send(recording ? 514 : 513, recording ? "Stop video" : "Start video"));
+        Button gallery = button("View camera gallery");
+        root.addView(gallery);
+        gallery.setOnClickListener(v -> {
+            stopPreview();
+            openGallery(BASE + "DCIM/");
+        });
+        TextView note = label("Camera: " + HOST + "   |   No YI account required", 12);
+        note.setTextColor(MUTED);
+        root.addView(note);
+    }
+
+    private int dp(int units) { return (int)(units * getResources().getDisplayMetrics().density + .5f); }
+
+    private void showWifiDialog() {
+        new AlertDialog.Builder(this)
+            .setTitle("Connect to the YI camera")
+            .setMessage("1. Turn on the camera's Wi-Fi.\n2. Connect to the YI Wi-Fi network in Android Settings.\n3. Default Wi-Fi password: 1234567890\n4. If prompted, stay connected without internet.\n5. Return to this app.")
+            .setNeutralButton("Copy password", (d, w) -> {
+                ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                clipboard.setPrimaryClip(ClipData.newPlainText("YI Wi-Fi password", "1234567890"));
+                android.widget.Toast.makeText(this, "Password copied", android.widget.Toast.LENGTH_SHORT).show();
+            })
+            .setPositiveButton("Open Wi-Fi Settings", (d, w) -> {
+                try { startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)); }
+                catch (Exception e) { status.setText("Could not open Wi-Fi settings: " + e.getMessage()); }
+            })
+            .setNegativeButton("Close", null)
+            .show();
+    }
+
+    private void startPreview() {
+        stopPreview();
+        status.setText("Connecting to RTSP preview...");
+        try {
+            player = new ExoPlayer.Builder(this).build();
+            playerView.setPlayer(player);
+            player.addListener(new Player.Listener() {
+                @Override public void onPlaybackStateChanged(int state) {
+                    if (state == Player.STATE_READY) status.setText("Live preview connected");
+                    if (state == Player.STATE_BUFFERING) status.setText("Buffering preview...");
+                }
+                @Override public void onPlayerError(PlaybackException error) {
+                    status.setText("Preview error: " + error.getErrorCodeName() + " — " + error.getMessage());
+                }
+            });
+            RtspMediaSource.Factory factory = new RtspMediaSource.Factory().setForceUseRtpTcp(true);
+            player.setMediaSource(factory.createMediaSource(MediaItem.fromUri(STREAM_URL)));
+            player.prepare();
+            player.play();
+        } catch (Exception e) {
+            status.setText("Preview unavailable: " + e.getMessage());
+            stopPreview();
+        }
+    }
+
+    private void stopPreview() {
+        if (player != null) {
+            playerView.setPlayer(null);
+            player.release();
+            player = null;
+        }
+    }
+
+    private void openGallery(String folderUrl) {
+        inGallery = true;
+        LinearLayout gallery = screen("Camera gallery");
+        Button back = button("Back to camera controls");
+        gallery.addView(back);
+        back.setOnClickListener(v -> showControls());
+        TextView info = label("Loading photos from the camera...", 14);
+        info.setTextColor(MUTED);
+        gallery.addView(info);
+        LinearLayout folders = new LinearLayout(this);
+        folders.setOrientation(LinearLayout.VERTICAL);
+        gallery.addView(folders);
+        GridLayout grid = new GridLayout(this);
+        grid.setColumnCount(2);
+        gallery.addView(grid);
+        worker.execute(() -> {
+            try {
+                List<String> links = listDirectory(folderUrl);
+                List<String> images = new ArrayList<>();
+                List<String> subfolders = new ArrayList<>();
+                List<String> videos = new ArrayList<>();
+                for (String url : links) {
+                    if (url.endsWith("/")) subfolders.add(url);
+                    else if (isImage(url)) images.add(url);
+                    else if (isVideo(url)) videos.add(url);
+                }
+                                runOnUiThread(() -> {
+                    info.setText(images.size() + " photos, " + videos.size() + " videos in this folder. Tap a folder to browse more.");
+                    for (String path : subfolders) {
+                        Button b = button("Folder: " + filename(path));
+                        folders.addView(b);
+                        b.setOnClickListener(v -> openGallery(path));
+                    }
+                    if (images.isEmpty() && subfolders.isEmpty() && videos.isEmpty()) info.setText("No photos found in this folder. Browse other camera folders or verify an SD card is inserted.");
+                    for (String url : images) addThumbnail(grid, url);
+                    for (String url : videos) {
+                        Button videoButton = button("Play video: " + filename(url));
+                        folders.addView(videoButton);
+                        videoButton.setOnClickListener(v -> openVideo(url));
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> info.setText("Could not load camera gallery: " + e.getMessage()));
+            }
+        });
+    }
+
+    private String filename(String url) {
+        String name = url.endsWith("/") ? url.substring(0, url.length()-1) : url;
+        int idx = name.lastIndexOf('/');
+        return name.substring(idx+1);
+    }
+
+    private boolean isImage(String s) {
+        String lower = s.toLowerCase(Locale.US);
+        return lower.matches(".*\\.(jpg|jpeg|png|webp)(\\?.*)?$");
+    }
+
+    private boolean isVideo(String s) {
+        String lower = s.toLowerCase(Locale.US);
+        return lower.matches(".*\\.(mp4|mov|insv)(\\?.*)?$");
+    }
+
+    private List<String> listDirectory(String folderUrl) throws Exception {
+        String html = readText(folderUrl);
+        Matcher matcher = Pattern.compile("(?i)href\\s*=\\s*[\"']([^\"']+)[\"']").matcher(html);
+        List<String> results = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        URI base = URI.create(folderUrl);
+        while (matcher.find()) {
+            String href = matcher.group(1);
+            if (href.startsWith("?") || href.startsWith("#") || href.equals("../") || href.startsWith("javascript:")) continue;
+            URI resolved;
+            try { resolved = base.resolve(href.replace("&amp;", "&")); } catch (Exception e) { continue; }
+            if (!"192.168.42.1".equals(resolved.getHost())) continue;
+            String path = resolved.getPath();
+            if (path == null || !path.startsWith("/DCIM/") || path.equals(base.getPath())) continue;
+            String value = resolved.toString();
+            if (seen.add(value)) results.add(value);
+        }
+        return results;
+    }
+
+    private String readText(String address) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(address).openConnection();
+        c.setConnectTimeout(4000);
+        c.setReadTimeout(8000);
+        try (InputStream input = c.getInputStream()) {
+            ByteArrayOutputStream data = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = input.read(buf)) != -1 && data.size() < 1024 * 1024) data.write(buf, 0, n);
+            return data.toString("UTF-8");
+        } finally { c.disconnect(); }
+    }
+
+    private Bitmap loadBitmap(String url, int sampleSize) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(4000);
+        c.setReadTimeout(12000);
+        try (InputStream input = c.getInputStream()) {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sampleSize;
+            return BitmapFactory.decodeStream(input, null, opts);
+        } finally { c.disconnect(); }
+    }
+
+    private void addThumbnail(GridLayout grid, String url) {
+        FrameLayout tile = new FrameLayout(this);
+        GridLayout.LayoutParams params = new GridLayout.LayoutParams();
+        params.width = getResources().getDisplayMetrics().widthPixels / 2 - dp(28);
+        params.height = dp(142);
+        params.setMargins(dp(3), dp(3), dp(3), dp(3));
+        grid.addView(tile, params);
+        ImageView image = new ImageView(this);
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        image.setBackgroundColor(Color.rgb(37, 47, 60));
+        tile.addView(image, new FrameLayout.LayoutParams(-1, -1));
+        TextView caption = label(filename(url), 10);
+        caption.setMaxLines(1);
+        caption.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        caption.setBackgroundColor(0xB0000000);
+        FrameLayout.LayoutParams cap = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        tile.addView(caption, cap);
+        tile.setOnClickListener(v -> openImage(url));
+        worker.execute(() -> {
+            try {
+                Bitmap bitmap = loadBitmap(url, 8);
+                if (bitmap == null) throw new IOException("Unable to decode photo");
+                runOnUiThread(() -> image.setImageBitmap(bitmap));
+            } catch (Exception e) {
+                runOnUiThread(() -> caption.setText(filename(url) + " (preview unavailable)"));
+            }
+        });
+    }
+
+    private void openVideo(String url) {
+        PlayerView view = new PlayerView(this);
+        view.setUseController(true);
+        ExoPlayer videoPlayer = new ExoPlayer.Builder(this).build();
+        view.setPlayer(videoPlayer);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle(filename(url))
+            .setView(view)
+            .setPositiveButton("Close", null)
+            .create();
+        dialog.setOnDismissListener(d -> {
+            view.setPlayer(null);
+            videoPlayer.release();
+        });
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, dp(350));
+        }
+        videoPlayer.setMediaItem(MediaItem.fromUri(url));
+        videoPlayer.prepare();
+        videoPlayer.play();
+    }
+
+    private void openImage(String url) {
+        ImageView full = new ImageView(this);
+        full.setBackgroundColor(Color.BLACK);
+        full.setAdjustViewBounds(true);
+        full.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle(filename(url))
+            .setView(full)
+            .setPositiveButton("Close", null)
+            .create();
+        dialog.show();
+        worker.execute(() -> {
+            try {
+                Bitmap image = loadBitmap(url, 2);
+                if (image == null) throw new IOException("Unsupported photo format");
+                runOnUiThread(() -> { if (dialog.isShowing()) full.setImageBitmap(image); });
+            } catch (Exception e) {
+                runOnUiThread(() -> { if (dialog.isShowing()) dialog.setTitle("Photo error: " + e.getMessage()); });
+            }
+        });
+    }
+
+    private void send(int command, String label) {
+        status.setText(label + "...");
+        worker.execute(() -> {
+            String result;
+            try (Socket socket = new Socket()) {
+                socket.connect(new InetSocketAddress(HOST, 7878), 4000);
+                socket.setSoTimeout(5000);
+                InputStream in = socket.getInputStream();
+                OutputStream out = socket.getOutputStream();
+                JSONObject auth = new JSONObject();
+                auth.put("msg_id", 257);
+                auth.put("token", 0);
+                write(out, auth);
+                JSONObject response = readFor(in, 257);
+                if (response.optInt("rval", -1) != 0) throw new IOException("Session refused: " + response);
+                JSONObject request = new JSONObject();
+                request.put("msg_id", command);
+                request.put("token", response.getInt("param"));
+                write(out, request);
+                JSONObject reply = readFor(in, command);
+                if (reply.optInt("rval", -1) != 0) throw new IOException("Camera rejected command: " + reply);
+                result = label + " accepted";
+                if (command == 513 || command == 514) {
+                    runOnUiThread(() -> {
+                        recording = command == 513;
+                        recordButton.setText(recording ? "STOP VIDEO" : "START VIDEO");
+                    });
+                }
+            } catch (Exception e) { result = "Error: " + e.getMessage(); }
+            String finalResult = result;
+            runOnUiThread(() -> { if (status != null) status.setText(finalResult); });
+        });
+    }
+
+    private void write(OutputStream out, JSONObject message) throws Exception {
+        out.write((message.toString() + "\n").getBytes("UTF-8"));
+        out.flush();
+    }
+
+    private JSONObject readFor(InputStream in, int messageId) throws Exception {
+        ByteArrayOutputStream line = new ByteArrayOutputStream();
+        long until = System.currentTimeMillis() + 5000;
+        while (System.currentTimeMillis() < until) {
+            int ch = in.read();
+            if (ch < 0) throw new EOFException("Camera disconnected");
+            if (ch == '\n') {
+                if (line.size() > 0) {
+                    JSONObject response = new JSONObject(line.toString("UTF-8").trim());
+                    if (response.optInt("msg_id", -1) == messageId) return response;
+                }
+                line.reset();
+            } else if (line.size() < 16384) line.write(ch);
+        }
+        throw new IOException("No response for command " + messageId);
+    }
+
+    @Override public void onBackPressed() {
+        // Gallery replaces the control view, so Back returns to controls.
+        if (inGallery) { showControls(); return; }
+        super.onBackPressed();
+    }
+
+    @Override protected void onDestroy() {
+        stopPreview();
+        worker.shutdownNow();
+        super.onDestroy();
+    }
 }

@@ -1,4 +1,35 @@
 plugins { id 'com.android.application' }
-android { namespace 'com.yi360.remote'; compileSdk 35
-    defaultConfig { applicationId 'com.yi360.remote'; minSdk 26; targetSdk 28; versionCode 1; versionName '0.1' }
+
+android {
+    namespace 'com.yi360.remote'
+    compileSdk 35
+    buildFeatures { buildConfig true }
+    signingConfigs {
+        yi360 {
+            storeFile file('yi360-upload.p12')
+            storePassword System.getenv('APK_KEY_PASSWORD') ?: ''
+            keyAlias 'yi360remote'
+            keyPassword System.getenv('APK_KEY_PASSWORD') ?: ''
+        }
+    }
+    defaultConfig {
+        applicationId 'com.yi360.remote'
+        minSdk 26
+        targetSdk 28
+        versionCode (System.getenv('GITHUB_RUN_NUMBER') ?: '3').toInteger()
+        versionName '0.3.' + (System.getenv('GITHUB_RUN_NUMBER') ?: '3')
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.yi360
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core:1.15.0'
+    implementation 'androidx.media3:media3-exoplayer:1.11.1'
+    implementation 'androidx.media3:media3-exoplayer-rtsp:1.11.1'
+    implementation 'androidx.media3:media3-ui:1.11.1'
 }
