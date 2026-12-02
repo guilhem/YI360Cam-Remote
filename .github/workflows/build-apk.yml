@@ -33,19 +33,35 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build APK
-        run: gradle :app:assembleDebug --no-daemon
+      - name: Restore permanent signing key
+        env:
+          APK_KEYSTORE_BASE64: ${{ secrets.APK_KEYSTORE_BASE64 }}
+          APK_KEY_PASSWORD: ${{ secrets.APK_KEY_PASSWORD }}
+        run: |
+          if [ -z "$APK_KEYSTORE_BASE64" ] || [ -z "$APK_KEY_PASSWORD" ]; then
+            echo "::error::Missing APK signing secrets"
+            exit 1
+          fi
+
+          printf '%s' "$APK_KEYSTORE_BASE64" | base64 --decode > app/yi360-upload.p12
+
+          test -s app/yi360-upload.p12
+
+      - name: Build signed release APK
+        env:
+          APK_KEY_PASSWORD: ${{ secrets.APK_KEY_PASSWORD }}
+        run: gradle :app:assembleRelease --no-daemon
 
       - name: Prepare direct-download APK
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk Yi360Remote.apk
+          cp app/build/outputs/apk/release/app-release.apk Yi360Remote.apk
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.1.${{ github.run_number }}" \
+          gh release create "v0.3.${{ github.run_number }}" \
             Yi360Remote.apk \
-            --title "YI 360 Remote v0.1.${{ github.run_number }}" \
-            --notes "Experimental Android APK for YI 360 VR cameras. Photo, video, and preview functionality require device testing." \
+            --title "YI 360 Remote v0.3.${{ github.run_number }}" \
+            --notes "Signed Android release with in-app update support." \
             --latest
