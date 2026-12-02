@@ -1,27 +1,19 @@
 ## Download YI 360 Remote for Android
 
-**[Download the compiled Android APK](https://github.com/nickdeezy1/YI360Cam-Remote/actions/runs/46955537167/artifacts/15644224242)**
+### [Download the latest Android APK](https://github.com/nickdeezy1/YI360Cam-Remote/releases/latest/download/Yi360Remote.apk)
 
-The APK was successfully compiled using GitHub Actions on December 2, 2026.
+Download the APK directly to your Android phone and open it to install.
 
-### Installation
-
-1. Open the download link above.
-2. Under **Artifacts**, click **Yi360Remote-debug-apk**.
-3. Extract the downloaded ZIP.
-4. Transfer `app-debug.apk` to your Android phone.
-5. Open the APK to install the application.
-
-### Features
-
+**Features**
 - Remote 360° photo capture
-- Start and stop video recording (experimental)
-- Live camera preview (experimental)
-- Photo countdown timer
-- Access to camera photos
-- Direct Wi-Fi connection — no YI account required
+- Video recording controls
+- Live preview
+- Countdown timer
+- Camera photo gallery
 
-**Note:** This is an experimental, debug-signed APK. Compilation succeeded, but the app has not yet been tested on an Android phone. GitHub build artifacts eventually expire; a fresh APK can be generated from the Actions tab.
+No original YI app, Bluetooth remote, or account required.
+
+*Experimental application. Video recording and live preview compatibility are still being tested.*
 
 # YI 360 Remote (experimental)
 
