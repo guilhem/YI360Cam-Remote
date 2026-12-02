@@ -11,7 +11,6 @@ import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
-import android.content.pm.PackageInfo;
 import android.os.Handler;
 import android.provider.Settings;
 import android.view.Gravity;
@@ -59,7 +58,6 @@ import java.util.regex.Pattern;
 public class MainActivity extends Activity {
     private static final String HOST = "192.168.42.1";
     private static final String BASE = "http://192.168.42.1/";
-    private static final String STREAM_URL = "rtsp://192.168.42.1/live";
     private static final int WHITE = Color.WHITE;
     private static final int MUTED = Color.rgb(187, 201, 224);
     private static final int BACKGROUND = Color.rgb(15, 21, 32);
@@ -68,8 +66,11 @@ public class MainActivity extends Activity {
     private LinearLayout root;
     private TextView status;
     private Button recordButton;
+    private Button previewButton;
     private PlayerView playerView;
     private ExoPlayer player;
+    private volatile int previewGeneration;
+    private boolean previewStarting;
     private boolean recording;
     private boolean inGallery;
     private int delay;
@@ -111,6 +112,7 @@ public class MainActivity extends Activity {
     }
 
     private void showControls() {
+        stopPreview();
         inGallery = false;
         root = screen("YI 360 REMOTE");
         status = label("Connect to the YI camera Wi-Fi to begin", 14);
@@ -124,23 +126,25 @@ public class MainActivity extends Activity {
         root.addView(wifi);
         wifi.setOnClickListener(v -> showWifiDialog());
 
-        root.addView(label("Live preview", 18));
-        playerView = new PlayerView(this);
-        playerView.setUseController(false);
+        root.addView(label("Live 360 panorama preview", 18));
+        playerView = (PlayerView) getLayoutInflater().inflate(R.layout.preview_player, root, false);
         playerView.setKeepScreenOn(true);
-        playerView.setBackgroundColor(Color.BLACK);
-        root.addView(playerView, new LinearLayout.LayoutParams(-1, dp(210)));
-        Button preview = button("Start live preview");
-        root.addView(preview);
-        preview.setOnClickListener(v -> {
-            if (player == null) {
-                startPreview();
-                preview.setText("Stop preview");
-            } else {
+        if (playerView.getVideoSurfaceView() instanceof
+                androidx.media3.exoplayer.video.spherical.SphericalGLSurfaceView) {
+            ((androidx.media3.exoplayer.video.spherical.SphericalGLSurfaceView)
+                playerView.getVideoSurfaceView()).setUseSensorRotation(false);
+        }
+        root.addView(playerView);
+        TextView previewTip = label("Swipe video to look around the room", 12);
+        previewTip.setTextColor(MUTED);
+        root.addView(previewTip);
+        previewButton = button("Start live panorama preview");
+        root.addView(previewButton);
+        previewButton.setOnClickListener(v -> {
+            if (player != null || previewStarting) {
                 stopPreview();
-                preview.setText("Start live preview");
                 status.setText("Preview stopped");
-            }
+            } else startPreview();
         });
 
         root.addView(label("Photo delay", 16));
@@ -155,7 +159,6 @@ public class MainActivity extends Activity {
                 delay = new int[]{0, 5, 10, 30}[position];
             }
         });
-
         Button photo = button("TAKE PHOTO");
         root.addView(photo);
         photo.setOnClickListener(v -> {
@@ -196,33 +199,61 @@ public class MainActivity extends Activity {
     }
 
     private void startPreview() {
-        stopPreview();
-        status.setText("Connecting to RTSP preview...");
-        try {
-            player = new ExoPlayer.Builder(this).build();
-            playerView.setPlayer(player);
-            player.addListener(new Player.Listener() {
-                @Override public void onPlaybackStateChanged(int state) {
-                    if (state == Player.STATE_READY) status.setText("Live preview connected");
-                    if (state == Player.STATE_BUFFERING) status.setText("Buffering preview...");
-                }
-                @Override public void onPlayerError(PlaybackException error) {
-                    status.setText("Preview error: " + error.getErrorCodeName() + " — " + error.getMessage());
-                }
-            });
-            RtspMediaSource.Factory factory = new RtspMediaSource.Factory().setForceUseRtpTcp(true);
-            player.setMediaSource(factory.createMediaSource(MediaItem.fromUri(STREAM_URL)));
-            player.prepare();
-            player.play();
-        } catch (Exception e) {
-            status.setText("Preview unavailable: " + e.getMessage());
-            stopPreview();
-        }
+        if (previewStarting || player != null) return;
+        previewStarting = true;
+        final int generation = ++previewGeneration;
+        status.setText("Enabling camera viewfinder...");
+        if (previewButton != null) previewButton.setText("Stop preview");
+        worker.execute(() -> {
+            try {
+                final String url = PreviewActivator.enable();
+                runOnUiThread(() -> {
+                    if (generation != previewGeneration || isFinishing() || isDestroyed()) return;
+                    previewStarting = false;
+                    try {
+                        player = new ExoPlayer.Builder(this).build();
+                        playerView.setPlayer(player);
+                        player.addListener(new Player.Listener() {
+                            @Override public void onPlaybackStateChanged(int state) {
+                                if (generation != previewGeneration) return;
+                                if (state == Player.STATE_READY) status.setText("Live panorama: swipe to look around");
+                                else if (state == Player.STATE_BUFFERING) status.setText("Buffering live panorama...");
+                            }
+                            @Override public void onPlayerError(PlaybackException error) {
+                                if (generation != previewGeneration) return;
+                                status.setText("Preview error: " + error.getErrorCodeName() + " — " + error.getMessage());
+                                mainHandler.post(() -> {
+                                    if (generation == previewGeneration) stopPreview();
+                                });
+                            }
+                        });
+                        RtspMediaSource.Factory source = new RtspMediaSource.Factory()
+                                .setForceUseRtpTcp(true);
+                        player.setMediaSource(source.createMediaSource(MediaItem.fromUri(url)));
+                        status.setText("Connecting to " + url + "...");
+                        player.prepare();
+                        player.play();
+                    } catch (Exception ex) {
+                        stopPreview();
+                        status.setText("Preview unavailable: " + ex.getMessage());
+                    }
+                });
+            } catch (Exception ex) {
+                runOnUiThread(() -> {
+                    if (generation != previewGeneration) return;
+                    stopPreview();
+                    status.setText("Could not enable preview: " + ex.getMessage());
+                });
+            }
+        });
     }
 
     private void stopPreview() {
+        previewGeneration++;
+        previewStarting = false;
+        if (previewButton != null) previewButton.setText("Start live panorama preview");
         if (player != null) {
-            playerView.setPlayer(null);
+            if (playerView != null) playerView.setPlayer(null);
             player.release();
             player = null;
         }
@@ -254,7 +285,7 @@ public class MainActivity extends Activity {
                     else if (isImage(url)) images.add(url);
                     else if (isVideo(url)) videos.add(url);
                 }
-                                runOnUiThread(() -> {
+                runOnUiThread(() -> {
                     info.setText(images.size() + " photos, " + videos.size() + " videos in this folder. Tap a folder to browse more.");
                     for (String path : subfolders) {
                         Button b = button("Folder: " + filename(path));
@@ -466,7 +497,6 @@ public class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        // Gallery replaces the control view, so Back returns to controls.
         if (inGallery) { showControls(); return; }
         super.onBackPressed();
     }
