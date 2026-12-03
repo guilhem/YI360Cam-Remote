@@ -6,6 +6,12 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.ContentValues;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.content.ContentResolver;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -62,6 +68,10 @@ public class MainActivity extends Activity {
     private static final int MUTED = Color.rgb(187, 201, 224);
     private static final int BACKGROUND = Color.rgb(15, 21, 32);
     private final ExecutorService worker = Executors.newFixedThreadPool(3);
+    // All camera control commands execute sequentially; never race preview stop with shutter.
+    private final ExecutorService cameraWorker = Executors.newSingleThreadExecutor();
+    private static final int SAVE_FILE_REQUEST = 4705;
+    private String pendingDownloadUrl;
     private final Handler mainHandler = new Handler(android.os.Looper.getMainLooper());
     private LinearLayout root;
     private TextView status;
@@ -204,7 +214,7 @@ public class MainActivity extends Activity {
         final int generation = ++previewGeneration;
         status.setText("Enabling camera viewfinder...");
         if (previewButton != null) previewButton.setText("Stop preview");
-        worker.execute(() -> {
+        cameraWorker.execute(() -> {
             try {
                 final String url = PreviewActivator.enable();
                 runOnUiThread(() -> {
@@ -248,7 +258,9 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void stopPreview() {
+    /** Immediately release the Android player. Return true if camera viewfinder was started. */
+    private boolean stopLocalPreview() {
+        boolean active = previewStarting || player != null;
         previewGeneration++;
         previewStarting = false;
         if (previewButton != null) previewButton.setText("Start live panorama preview");
@@ -257,6 +269,23 @@ public class MainActivity extends Activity {
             player.release();
             player = null;
         }
+        return active;
+    }
+
+    /** Stop RTSP at the camera, not just in ExoPlayer. */
+    private void stopPreview() {
+        if (!stopLocalPreview()) return;
+        if (status != null) status.setText("Releasing camera viewfinder...");
+        cameraWorker.execute(() -> {
+            try {
+                PreviewActivator.stop();
+                runOnUiThread(() -> { if (status != null && !inGallery)
+                    status.setText("Preview stopped; camera released"); });
+            } catch (Exception e) {
+                runOnUiThread(() -> { if (status != null && !inGallery)
+                    status.setText("Camera release failed: " + e.getMessage()); });
+            }
+        });
     }
 
     private void openGallery(String folderUrl) {
@@ -404,6 +433,7 @@ public class MainActivity extends Activity {
             .setTitle(filename(url))
             .setView(view)
             .setPositiveButton("Close", null)
+            .setNeutralButton("Download to phone", (d, which) -> downloadToPhone(url))
             .create();
         dialog.setOnDismissListener(d -> {
             view.setPlayer(null);
@@ -427,6 +457,7 @@ public class MainActivity extends Activity {
             .setTitle(filename(url))
             .setView(full)
             .setPositiveButton("Close", null)
+            .setNeutralButton("Download to phone", (d, which) -> downloadToPhone(url))
             .create();
         dialog.show();
         worker.execute(() -> {
@@ -440,35 +471,136 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void send(int command, String label) {
-        status.setText(label + "...");
+    /** Save the original camera file byte-for-byte, not a screenshot or compressed thumbnail. */
+    private void notifyDownload(String message) {
+        runOnUiThread(() -> {
+            if (status != null) status.setText(message);
+            android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show();
+        });
+    }
+
+    private void downloadToPhone(String address) {
+        try {
+            URI uri = URI.create(address);
+            if (!"http".equalsIgnoreCase(uri.getScheme()) || !HOST.equals(uri.getHost()) ||
+                uri.getPath() == null || !uri.getPath().startsWith("/DCIM/")) {
+                throw new IOException("Unexpected camera file address");
+            }
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                pendingDownloadUrl = address;
+                Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                save.addCategory(Intent.CATEGORY_OPENABLE);
+                save.setType(mimeType(filename(address)));
+                save.putExtra(Intent.EXTRA_TITLE, safeFilename(address));
+                startActivityForResult(save, SAVE_FILE_REQUEST);
+            } else {
+                status.setText("Downloading " + safeFilename(address) + "...");
+                worker.execute(() -> saveToDownloads(address));
+            }
+        } catch (Exception ex) {
+            notifyDownload("Download unavailable: " + ex.getMessage());
+        }
+    }
+
+    private String safeFilename(String address) {
+        String path = URI.create(address).getPath();
+        String name = path.substring(path.lastIndexOf('/') + 1);
+        return name.replaceAll("[^A-Za-z0-9._-]", "_");
+    }
+
+    private String mimeType(String filename) {
+        String n = filename.toLowerCase(Locale.US);
+        if (n.endsWith(".jpg") || n.endsWith(".jpeg")) return "image/jpeg";
+        if (n.endsWith(".png")) return "image/png";
+        if (n.endsWith(".webp")) return "image/webp";
+        if (n.endsWith(".mp4")) return "video/mp4";
+        if (n.endsWith(".mov")) return "video/quicktime";
+        return "application/octet-stream";
+    }
+
+    private void saveToDownloads(String address) {
+        Uri item = null;
+        try {
+            ContentResolver resolver = getContentResolver();
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeFilename(address));
+            values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType(safeFilename(address)));
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/YI360Remote");
+            values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+            item = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (item == null) throw new IOException("Could not create file in Downloads");
+            try (OutputStream output = resolver.openOutputStream(item)) {
+                if (output == null) throw new IOException("Could not open destination file");
+                copyCameraFile(address, output);
+            }
+            ContentValues ready = new ContentValues();
+            ready.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            resolver.update(item, ready, null, null);
+            notifyDownload("Saved to Downloads/YI360Remote: " + safeFilename(address));
+        } catch (Exception ex) {
+            if (item != null) getContentResolver().delete(item, null, null);
+            notifyDownload("Download failed: " + ex.getMessage());
+        }
+    }
+
+    private void copyCameraFile(String address, OutputStream output) throws Exception {
+        HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
+        connection.setConnectTimeout(8000);
+        connection.setReadTimeout(30000);
+        try {
+            if (connection.getResponseCode() != 200)
+                throw new IOException("Camera HTTP " + connection.getResponseCode());
+            try (InputStream input = connection.getInputStream()) {
+                byte[] buffer = new byte[65536];
+                int n;
+                while ((n = input.read(buffer)) != -1) output.write(buffer, 0, n);
+                output.flush();
+            }
+        } finally { connection.disconnect(); }
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != SAVE_FILE_REQUEST) return;
+        String url = pendingDownloadUrl;
+        pendingDownloadUrl = null;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null || url == null) return;
+        Uri destination = data.getData();
+        status.setText("Downloading " + safeFilename(url) + "...");
         worker.execute(() -> {
+            try (OutputStream output = getContentResolver().openOutputStream(destination, "w")) {
+                if (output == null) throw new IOException("Could not open selected file");
+                copyCameraFile(url, output);
+                notifyDownload("Saved to phone: " + safeFilename(url));
+            } catch (Exception e) {
+                notifyDownload("Download failed: " + e.getMessage());
+            }
+        });
+    }
+
+    private void send(int command, String label) {
+        // If preview is running, closing the player alone does NOT free the camera.
+        final boolean mustStopViewfinder = stopLocalPreview();
+        status.setText(mustStopViewfinder ? "Stopping viewfinder before " + label.toLowerCase(Locale.US) + "..." : label + "...");
+        cameraWorker.execute(() -> {
             String result;
-            try (Socket socket = new Socket()) {
-                socket.connect(new InetSocketAddress(HOST, 7878), 4000);
-                socket.setSoTimeout(5000);
-                InputStream in = socket.getInputStream();
-                OutputStream out = socket.getOutputStream();
-                JSONObject auth = new JSONObject();
-                auth.put("msg_id", 257);
-                auth.put("token", 0);
-                write(out, auth);
-                JSONObject response = readFor(in, 257);
-                if (response.optInt("rval", -1) != 0) throw new IOException("Session refused: " + response);
-                JSONObject request = new JSONObject();
-                request.put("msg_id", command);
-                request.put("token", response.getInt("param"));
-                write(out, request);
-                JSONObject reply = readFor(in, command);
-                if (reply.optInt("rval", -1) != 0) throw new IOException("Camera rejected command: " + reply);
+            try {
+                if (mustStopViewfinder) {
+                    // This runs after any in-flight start request, and before capture.
+                    PreviewActivator.stop();
+                }
+                // Use the same robust JSON framing as preview activation (camera may omit newline).
+                PreviewActivator.command(command);
                 result = label + " accepted";
                 if (command == 513 || command == 514) {
                     runOnUiThread(() -> {
                         recording = command == 513;
-                        recordButton.setText(recording ? "STOP VIDEO" : "START VIDEO");
+                        if (recordButton != null) recordButton.setText(recording ? "STOP VIDEO" : "START VIDEO");
                     });
                 }
-            } catch (Exception e) { result = "Error: " + e.getMessage(); }
+            } catch (Exception e) {
+                result = "Camera error: " + e.getMessage();
+            }
             String finalResult = result;
             runOnUiThread(() -> { if (status != null) status.setText(finalResult); });
         });
@@ -501,8 +633,14 @@ public class MainActivity extends Activity {
         super.onBackPressed();
     }
 
+    @Override protected void onStop() {
+        stopPreview();
+        super.onStop();
+    }
+
     @Override protected void onDestroy() {
         stopPreview();
+        cameraWorker.shutdown(); // Allow queued STOP_VF / STOP_SESSION to finish.
         worker.shutdownNow();
         super.onDestroy();
     }

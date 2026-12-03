@@ -49,6 +49,69 @@ public final class PreviewActivator {
         }
     }
 
+    /** Camera-side cleanup: 260 stops the viewfinder; 258 releases the control session. */
+    public static void stop() throws Exception {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(HOST, 7878), 6000);
+            socket.setSoTimeout(10000);
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+            int token = authenticate(input, output);
+            Exception stopError = null;
+            try {
+                JSONObject answer = issue(input, output, token, 260);
+                if (answer.optInt("rval", -1) != 0)
+                    throw new IOException("Camera rejected stop viewfinder (260): " + answer);
+            } catch (Exception ex) { stopError = ex; }
+            // Always try to close the session, even if 260 was rejected.
+            try {
+                JSONObject answer = issue(input, output, token, 258);
+                if (answer.optInt("rval", -1) != 0)
+                    throw new IOException("Camera rejected end session (258): " + answer);
+            } catch (Exception ex) {
+                // Firmware may close the session itself after STOP_VF.
+                // A successful STOP_VF is sufficient to proceed with capture.
+                if (stopError != null) stopError.addSuppressed(ex);
+            }
+            if (stopError != null) throw stopError;
+        }
+    }
+
+    /** Send a photo / video command in its own authenticated control session. */
+    public static void command(int command) throws Exception {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(HOST, 7878), 6000);
+            socket.setSoTimeout(10000);
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+            int token = authenticate(input, output);
+            JSONObject result = issue(input, output, token, command);
+            if (result.optInt("rval", -1) != 0)
+                throw new IOException("Camera rejected " + command + ": " + result);
+            // Avoid holding the camera in remote-session mode after a capture command.
+            try { issue(input, output, token, 258); } catch (Exception ignored) { }
+        }
+    }
+
+    private static int authenticate(InputStream input, OutputStream output) throws Exception {
+        JSONObject hello = new JSONObject();
+        hello.put("msg_id", 257);
+        hello.put("token", 0);
+        send(output, hello);
+        JSONObject answer = readJson(input, 257);
+        if (answer.optInt("rval", -1) != 0)
+            throw new IOException("Camera authentication failed: " + answer);
+        return answer.getInt("param");
+    }
+
+    private static JSONObject issue(InputStream input, OutputStream output, int token, int id) throws Exception {
+        JSONObject cmd = new JSONObject();
+        cmd.put("msg_id", id);
+        cmd.put("token", token);
+        send(output, cmd);
+        return readJson(input, id);
+    }
+
     private static void send(OutputStream output, JSONObject command) throws IOException {
         byte[] bytes = (command.toString() + "\n").getBytes(StandardCharsets.UTF_8);
         output.write(bytes);
