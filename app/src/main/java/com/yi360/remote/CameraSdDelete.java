@@ -22,77 +22,6 @@ public final class CameraSdDelete {
     private static final String HOST = "192.168.42.1";
 
     /**
-     * v0.9.8 diagnostic-only. Command 1026 (GET_MEDIAINFO) is read-only.
-     * No deletion command is issued in this version. Firmware support and path
-     * layout must be determined from real camera replies before enabling delete.
-     */
-    public static void diagnose(android.content.Context context, String address) throws Exception {
-        MediaTransfer.validate(address);
-        URI uri = URI.create(address);
-        String raw = uri.getRawPath();
-        String relative = raw.substring("/DCIM/".length());
-        if (!relative.matches("[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)+\\.[A-Za-z0-9]+") ||
-            relative.contains("..") || relative.contains("%") || relative.contains("\\\\"))
-            throw new IOException("Unsafe media path");
-        String filename = MediaTransfer.name(address);
-        CameraDebugLog.add(context, "v0.9.8 read-only media info diagnostic: " + filename);
-        // Confirm the exact gallery URL resolves before probing the control API.
-        if (!httpFileExists(address)) throw new IOException("Selected file not available through gallery: " + filename);
-        StringBuilder report = new StringBuilder("v0.9.8 READ-ONLY diagnostics for " + filename + "\n");
-        try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress(HOST, 7878), 5000);
-            socket.setSoTimeout(4000);
-            InputStream in = socket.getInputStream();
-            OutputStream out = socket.getOutputStream();
-            JSONObject auth = command(in, out, 0, 257, null);
-            requireSuccess(auth, "authenticate");
-            int token = auth.getInt("param");
-            try {
-                JSONObject device = command(in, out, token, 11, null);
-                String media = cameraSdRoot(null, device);
-                report.append("Camera media_folder: ").append(device.optString("media_folder", "unavailable"))
-                    .append("\nHTTP file: /DCIM/").append(relative).append("\n");
-                if (media == null) {
-                    throw new IOException(report + "Camera did not return a safe SD media folder; nothing was deleted.");
-                }
-                String parent = media.substring(0, media.lastIndexOf('/'));
-                String[] paths = {
-                    media + "/" + relative,
-                    media + "/" + filename,
-                    parent + "/" + relative,
-                    media + "/DCIM/" + relative,
-                    parent + "/DCIM/" + relative,
-                    "/DCIM/" + relative
-                };
-                java.util.LinkedHashSet<String> unique = new java.util.LinkedHashSet<>();
-                for (String candidate : paths) {
-                    if (!unique.add(candidate)) continue;
-                    try {
-                        JSONObject reply = command(in, out, token, 1026, candidate);
-                        String shortReply = reply.toString();
-                        if (shortReply.length() > 650) shortReply = shortReply.substring(0, 650) + "...";
-                        report.append("GET_MEDIAINFO(1026) ").append(candidate)
-                            .append(" => ").append(shortReply).append("\n");
-                    } catch (Exception ex) {
-                        report.append("GET_MEDIAINFO(1026) ").append(candidate)
-                            .append(" => ").append(ex.getClass().getSimpleName())
-                            .append(": ").append(ex.getMessage()).append("\n");
-                        // A timed-out response may arrive on the next request; avoid
-                        // misattributing it to a different path.
-                        if (ex instanceof java.net.SocketTimeoutException) break;
-                    }
-                }
-            } finally {
-                try { command(in, out, token, 258, null); } catch (Exception ignored) {}
-            }
-        }
-        report.append("No delete command was sent. Copy these results for analysis.");
-        String diagnostic = report.toString();
-        CameraDebugLog.add(context, diagnostic);
-        throw new IOException(diagnostic);
-    }
-
-    /**
      * Delete exactly one user-selected file. A read-only GET_MEDIAINFO check
      * must positively identify the file first. Never retry the destructive
      * command automatically: a timeout may mean the deletion succeeded.
@@ -112,7 +41,7 @@ public final class CameraSdDelete {
         if (!httpFileExists(address))
             throw new IOException("Selected file is missing from HTTP gallery: " + filename);
 
-        CameraDebugLog.add(context, "v0.10.1 filename-only delete test requested: " + cameraPath);
+        CameraDebugLog.add(context, "SD file delete requested: " + cameraPath);
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(HOST, 7878), 5000);
             socket.setSoTimeout(6000);
@@ -133,7 +62,7 @@ public final class CameraSdDelete {
                 long expectedSize = before.optLong("size", -1);
                 String type = before.optString("media_type", "");
                 boolean image = MediaTransfer.isImage(address);
-                if (expectedSize <= 0 || !(image ? "img".equals(type) : "video".equals(type) || "vid".equals(type)))
+                if (expectedSize <= 0 || !(image ? "img".equals(type) : "video".equalsIgnoreCase(type) || "vid".equalsIgnoreCase(type) || "mp4".equalsIgnoreCase(type) || "mov".equalsIgnoreCase(type) || "insv".equalsIgnoreCase(type)))
                     throw new IOException("Camera returned unexpected media info for " + filename + ": " + before);
 
                 // V0.10.1: The camera positively identified this file using the
@@ -160,7 +89,7 @@ public final class CameraSdDelete {
                 deleteRequest.put("msg_id", 1281);
                 deleteRequest.put("token", token);
                 deleteRequest.put("param", filename);
-                CameraDebugLog.add(context, "v0.10.1 DELETE 1281 filename-only after verified CD: "
+                CameraDebugLog.add(context, "DELETE 1281 filename-only after verified CD: "
                     + CameraDebugLog.safeJson(deleteRequest));
                 JSONObject result;
                 try {
@@ -168,11 +97,11 @@ public final class CameraSdDelete {
                     // after a timeout, since the outcome would be unknown.
                     result = commandObject(in, out, deleteRequest);
                 } catch (Exception ex) {
-                    CameraDebugLog.add(context, "v0.10.1 DELETE response unknown for " + filename + ": " + ex);
+                    CameraDebugLog.add(context, "DELETE response unknown for " + filename + ": " + ex);
                     throw new IOException("Delete outcome unknown for " + filename
                         + ". Refresh gallery and check the file; do not retry automatically.", ex);
                 }
-                CameraDebugLog.add(context, "v0.10.1 DELETE response 1281 " + filename + ": "
+                CameraDebugLog.add(context, "DELETE response 1281 " + filename + ": "
                     + CameraDebugLog.safeJson(result));
                 requireSuccess(result, "delete " + filename + " (1281)");
 

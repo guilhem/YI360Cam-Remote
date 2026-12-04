@@ -43,8 +43,3 @@ To continue, tap **More details → Install anyway** (or **Install anyway** if a
 ---
 
 *Created for YI 360 owners who want a simple way to control their camera from Android.*
-
-
-### Temporary troubleshooting
-
-Under Settings, **Download Logs** exports camera command diagnostics for SD-card deletion issues. This diagnostic option may be removed once confirmed working.

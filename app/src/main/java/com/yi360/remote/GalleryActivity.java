@@ -359,12 +359,7 @@ public class GalleryActivity extends Activity {
                     .setTitle(errors.isEmpty() ? "Camera files deleted" : "SD deletion stopped")
                     .setMessage(details)
                     .setPositiveButton("OK", null)
-                    .setNeutralButton("Copy details", (dialog,which) -> {
-                        android.content.ClipboardManager clipboard =
-                            (android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
-                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("SD deletion result", details));
-                        toast("Details copied");
-                    }).show();
+                    .show();
             });
         });
     }
