@@ -69,6 +69,11 @@ public class MainActivity extends Activity {
     private PreviewActivator.IdleSession idleSession;
     private int persistentFailures = 0;
     private long lastStatusRead = 0;
+    // Cached status survives idle control-session reconnects. Unsupported replies
+    // remain visibly unavailable instead of becoming fictional percentages.
+    private Integer lastBatteryPercent, lastSdUsedPercent;
+    private int successfulKeepaliveTicks = 0;
+    private long firstIdleConnectedAt = 0;
     private long nextPersistentRetry = 0;
     private boolean lastConnected = false;
     private volatile boolean pendingPreviewStart = false;
@@ -88,15 +93,25 @@ public class MainActivity extends Activity {
                     // Retry a persistent session periodically even after a previous failure;
                     // don't permanently switch to beeping authentication on one bad response.
                     if (persistentFailures < 2 || System.currentTimeMillis() >= nextPersistentRetry) {
-                        if (idleSession == null) idleSession = new PreviewActivator.IdleSession();
+                        if (idleSession == null) {
+                            idleSession = new PreviewActivator.IdleSession();
+                            firstIdleConnectedAt = System.currentTimeMillis();
+                            CameraDebugLog.add(thisActivity(), "v0.10.1 idle TCP session connected");
+                        }
                         idleSession.heartbeat();
                         online = true;
+                        ++successfulKeepaliveTicks;
+                        if (successfulKeepaliveTicks == 1 || successfulKeepaliveTicks % 3 == 0)
+                            CameraDebugLog.add(thisActivity(), "v0.10.1 idle keepalive tick "
+                                + successfulKeepaliveTicks + " OK; session age "
+                                + ((System.currentTimeMillis() - firstIdleConnectedAt) / 1000) + "s");
                         persistentFailures = 0;
                         consecutiveFailures = 0;
                         // Query through the SAME authenticated socket; no logout/login cycle.
                         if (shouldHeartbeat() && System.currentTimeMillis() - lastStatusRead >= 30000L) {
                             lastStatusRead = System.currentTimeMillis();
-                            PreviewActivator.DeviceStatus data = idleSession.readDeviceStatus();
+                            PreviewActivator.DeviceStatus data = idleSession.readDeviceStatus(
+                                message -> CameraDebugLog.add(thisActivity(), "v0.10.1 status: " + message));
                             runOnUiThread(() -> { if (activityVisible) showDeviceStatus(data); });
                         }
                     } else {
@@ -113,6 +128,8 @@ public class MainActivity extends Activity {
                         consecutiveFailures = 0;
                     }
                 } catch (Exception ex) {
+                    CameraDebugLog.add(thisActivity(), "v0.10.1 idle session failure: "
+                        + ex.getClass().getSimpleName() + ": " + ex.getMessage());
                     closeIdleSession();
                     persistentFailures++;
                     nextPersistentRetry = System.currentTimeMillis() + 120000L;
@@ -133,16 +150,21 @@ public class MainActivity extends Activity {
         }
     };
     /** Only call from serialized cameraQueue. */
+    private android.content.Context thisActivity() { return MainActivity.this; }
     private void closeIdleSession() {
         if (idleSession != null) {
             idleSession.close(); idleSession = null;
         }
     }
     private void showDeviceStatus(PreviewActivator.DeviceStatus data) {
+        if (data != null) {
+            if (data.batteryPercent != null) lastBatteryPercent = data.batteryPercent;
+            if (data.sdUsedPercent != null) lastSdUsedPercent = data.sdUsedPercent;
+        }
         if (batteryIndicator != null) batteryIndicator.setText("▣ " +
-            (data != null && data.batteryPercent != null ? data.batteryPercent + "%" : "--"));
+            (lastBatteryPercent == null ? "--" : lastBatteryPercent + "%"));
         if (storageIndicator != null) storageIndicator.setText("▤ SD " +
-            (data != null && data.sdUsedPercent != null ? data.sdUsedPercent + "% used" : "--"));
+            (lastSdUsedPercent == null ? "--" : lastSdUsedPercent + "% used"));
     }
     private PlayerView previewView;
     private ExoPlayer player;
@@ -546,6 +568,8 @@ public class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         activityVisible = true;
+        // Refresh on the first idle connection instead of waiting for a timer.
+        lastStatusRead = 0;
         ui.removeCallbacks(heartbeat);
         ui.post(heartbeat);
     }

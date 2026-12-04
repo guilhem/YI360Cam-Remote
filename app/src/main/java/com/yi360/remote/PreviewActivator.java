@@ -80,6 +80,7 @@ public final class PreviewActivator {
         private boolean storageQuerySupported = true;
         private Integer cachedBattery;
         private Integer cachedUsed;
+        private String lastBatteryReply = "not queried";
         public IdleSession() throws Exception {
             socket = new Socket();
             try {
@@ -103,6 +104,7 @@ public final class PreviewActivator {
             if (batteryQuerySupported) {
                 try {
                     JSONObject response = issue(input, output, token, 13);
+                    lastBatteryReply = response.toString();
                     if (response.optInt("rval", -1) == 0) {
                         Integer level = percentage(response.opt("level"));
                         if (level == null) level = percentage(response.opt("param"));
@@ -111,6 +113,7 @@ public final class PreviewActivator {
                         batteryQuerySupported = false; // Firmware doesn't implement this query.
                     }
                 } catch (java.net.SocketTimeoutException ex) {
+                    lastBatteryReply = "timeout: " + ex.getMessage();
                     batteryQuerySupported = false; // Don't repeatedly timeout or relogin.
                 }
             }
@@ -118,22 +121,30 @@ public final class PreviewActivator {
             httpPing();
         }
         /** Status readings through the existing session. No extra beep-producing login. */
-        public DeviceStatus readDeviceStatus() {
+        public DeviceStatus readDeviceStatus(java.util.function.Consumer<String> log) {
             if (closed) return new DeviceStatus(cachedBattery, cachedUsed);
+            log.accept("battery msg13=" + lastBatteryReply + "; parsed=" + cachedBattery);
             if (storageQuerySupported) {
                 try {
                     JSONObject totalResult = issueWithType(input, output, token, 5, "total");
+                    log.accept("SD GET_SPACE(5) type=total: " + totalResult);
                     JSONObject freeResult = issueWithType(input, output, token, 5, "free");
+                    log.accept("SD GET_SPACE(5) type=free: " + freeResult);
                     if (totalResult.optInt("rval", -1) == 0 && freeResult.optInt("rval", -1) == 0) {
                         Long total = count(totalResult.opt("param"));
                         Long free = count(freeResult.opt("param"));
                         if (total != null && free != null && free <= total) {
                             cachedUsed = (int)Math.max(0, Math.min(100,
                                 Math.round(100.0 * (total - free) / total)));
-                        }
-                    } else { storageQuerySupported = false; }
-                } catch (Exception ignored) { storageQuerySupported = false; }
-            }
+                        } else log.accept("SD values not usable as capacity counts; showing --");
+                    } else { storageQuerySupported = false;
+                        log.accept("SD command rejected; no unsupported repeated polls this session"); }
+                } catch (Exception ex) {
+                    storageQuerySupported = false;
+                    log.accept("SD status read error: " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
+                }
+            } else log.accept("SD GET_SPACE unsupported in this session");
+            log.accept("parsed status: battery=" + cachedBattery + "%, SD used=" + cachedUsed + "%");
             return new DeviceStatus(cachedBattery, cachedUsed);
         }
         @Override public void close() {

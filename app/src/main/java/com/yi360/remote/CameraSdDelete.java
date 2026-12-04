@@ -112,7 +112,7 @@ public final class CameraSdDelete {
         if (!httpFileExists(address))
             throw new IOException("Selected file is missing from HTTP gallery: " + filename);
 
-        CameraDebugLog.add(context, "v0.9.9 single-file delete requested: " + cameraPath);
+        CameraDebugLog.add(context, "v0.10.1 filename-only delete test requested: " + cameraPath);
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(HOST, 7878), 5000);
             socket.setSoTimeout(6000);
@@ -136,24 +136,44 @@ public final class CameraSdDelete {
                 if (expectedSize <= 0 || !(image ? "img".equals(type) : "video".equals(type) || "vid".equals(type)))
                     throw new IOException("Camera returned unexpected media info for " + filename + ": " + before);
 
-                // Experimental AMBA_DEL format: the reference client embeds its supplied
-                // JSON parameter unquoted. Try a *single-element array* for exactly one
-                // camera-verified file. Never auto-retry a destructive request.
-                JSONObject result;
+                // V0.10.1: The camera positively identified this file using the
+                // absolute path, but rejected absolute-path delete (-26). The
+                // next carefully scoped experiment uses a verified CD into the
+                // parent directory and a *filename-only string* delete request.
+                // This may still be rejected by YI V10 firmware.
+                String parent = cameraPath.substring(0, cameraPath.lastIndexOf('/'));
+                JSONObject cd = command(in, out, token, 1283, parent);
+                CameraDebugLog.add(context, "DELETE test CD (1283) " + parent + ": " + CameraDebugLog.safeJson(cd));
+                requireSuccess(cd, "enter exact media directory before delete (1283)");
+                String confirmedPwd = cd.optString("pwd", "");
+                if (!parent.equals(confirmedPwd))
+                    throw new IOException("Camera did not confirm exact directory before deletion: " + cd);
+
+                // Double-check the same file is still present after changing directory.
+                JSONObject secondCheck = command(in, out, token, 1026, cameraPath);
+                requireSuccess(secondCheck, "reverify target immediately before deletion (1026)");
+                if (secondCheck.optLong("size", -1) != expectedSize ||
+                    !type.equals(secondCheck.optString("media_type", "")))
+                    throw new IOException("Camera media details changed; refusing delete: " + secondCheck);
+
                 JSONObject deleteRequest = new JSONObject();
                 deleteRequest.put("msg_id", 1281);
                 deleteRequest.put("token", token);
-                JSONArray oneFile = new JSONArray();
-                oneFile.put(cameraPath);
-                deleteRequest.put("param", oneFile);
-                CameraDebugLog.add(context, "Experimental 1281 request (one file): " + CameraDebugLog.safeJson(deleteRequest));
+                deleteRequest.put("param", filename);
+                CameraDebugLog.add(context, "v0.10.1 DELETE 1281 filename-only after verified CD: "
+                    + CameraDebugLog.safeJson(deleteRequest));
+                JSONObject result;
                 try {
+                    // Destructive command is submitted EXACTLY ONCE. Never retry
+                    // after a timeout, since the outcome would be unknown.
                     result = commandObject(in, out, deleteRequest);
                 } catch (Exception ex) {
-                    CameraDebugLog.add(context, "DELETE response unknown for " + filename + ": " + ex);
-                    throw new IOException("Delete response unknown for " + filename + ". Do not retry: refresh gallery to check the file.", ex);
+                    CameraDebugLog.add(context, "v0.10.1 DELETE response unknown for " + filename + ": " + ex);
+                    throw new IOException("Delete outcome unknown for " + filename
+                        + ". Refresh gallery and check the file; do not retry automatically.", ex);
                 }
-                CameraDebugLog.add(context, "DELETE 1281 " + filename + ": " + CameraDebugLog.safeJson(result));
+                CameraDebugLog.add(context, "v0.10.1 DELETE response 1281 " + filename + ": "
+                    + CameraDebugLog.safeJson(result));
                 requireSuccess(result, "delete " + filename + " (1281)");
 
                 // Check camera control API first; do not interpret an HTTP cache hit as proof.
