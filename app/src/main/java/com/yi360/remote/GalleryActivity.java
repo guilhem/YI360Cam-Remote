@@ -113,7 +113,7 @@ public class GalleryActivity extends Activity {
         selectionRow.setGravity(Gravity.CENTER_VERTICAL); root.addView(selectionRow);
         progress = label("0 selected • DCIM/Yi360", 12);
         selectionRow.addView(progress, new LinearLayout.LayoutParams(0, dp(56), 1));
-        deleteButton = button("SD Check");
+        deleteButton = button("🗑 Delete");
         deleteButton.setTextSize(14); deleteButton.setBackgroundTintList(ColorStateList.valueOf(0xff963544));
         selectionRow.addView(deleteButton, new LinearLayout.LayoutParams(dp(110), dp(54)));
         deleteButton.setOnClickListener(v -> confirmDelete());
@@ -303,40 +303,67 @@ public class GalleryActivity extends Activity {
     }
     private void confirmDelete() {
         if (deleting || selected.isEmpty()) return;
-        // v0.9.8 explicitly makes deletion unavailable pending firmware validation.
-        // Diagnose one selection so one press never issues multiple control commands.
-        String file = selected.iterator().next();
+        // Capture a stable snapshot: gallery selections may span photos and videos.
+        List<String> targets = new ArrayList<>(selected);
+        java.util.Collections.sort(targets);
+        int photos = 0, videos = 0;
+        for (String target : targets) {
+            if (MediaTransfer.isVideo(target)) videos++; else photos++;
+        }
         new AlertDialog.Builder(this)
-            .setTitle("Check camera SD path")
-            .setMessage("Run a read-only file path diagnostic for " + MediaTransfer.name(file)
-                + "?\n\nNo photos or videos will be deleted in v0.9.8.")
+            .setTitle("Delete from camera SD card?")
+            .setMessage("Permanently delete " + targets.size() + " selected file(s) from the camera?\n"
+                + photos + " photo(s), " + videos + " video(s).\n\n"
+                + "This cannot be undone. Copies already downloaded to your phone are not affected.")
             .setNegativeButton("Cancel", null)
-            .setPositiveButton("Run check", (dialog, which) -> runSdDiagnostic(file))
+            .setPositiveButton("Delete permanently", (dialog, which) -> deleteSelected(targets))
             .show();
     }
-    private void runSdDiagnostic(String file) {
-        deleting = true; updateSelectionStatus();
-        progress.setText("Checking SD path for " + MediaTransfer.name(file) + "...");
+    private void deleteSelected(List<String> targets) {
+        if (deleting) return;
+        deleting = true;
+        updateSelectionStatus();
+        progress.setText("Deleting " + targets.size() + " file(s) from camera...");
         downloads.execute(() -> {
-            String details;
-            try {
-                CameraSdDelete.diagnose(this, file);
-                details = "No delete command was sent. No diagnostic details returned.";
-            } catch (Exception ex) { details = ex.getMessage() == null ? ex.toString() : ex.getMessage(); }
-            final String result = details;
+            int removed = 0; final List<String> errors = new ArrayList<>();
+            for (int i = 0; i < targets.size(); i++) {
+                final String address = targets.get(i);
+                final int number = i + 1;
+                runOnUiThread(() -> {
+                    if (!destroyed) progress.setText("Deleting " + number + "/" + targets.size() + " • " + MediaTransfer.name(address));
+                });
+                try {
+                    CameraSdDelete.delete(this, address);
+                    removed++;
+                    runOnUiThread(() -> {
+                        selected.remove(address);
+                        all.remove(address);
+                    });
+                } catch (Exception ex) {
+                    errors.add(MediaTransfer.name(address) + ": " + (ex.getMessage() == null ? ex.toString() : ex.getMessage()));
+                    // A failed or unknown response may indicate loss of camera connectivity.
+                    // Stop the batch instead of risking further operations.
+                    break;
+                }
+            }
+            int success = removed;
+            String result = "Confirmed deleted: " + success + " of " + targets.size() + ".";
+            if (!errors.isEmpty()) result += "\n\nStopped on error:\n" + errors.get(0);
+            String details = result;
             runOnUiThread(() -> {
                 if (destroyed) return;
-                deleting = false; render();
-                progress.setText("SD path check finished • Nothing deleted");
+                deleting = false;
+                render();
+                progress.setText("SD delete complete • " + success + " confirmed");
                 new AlertDialog.Builder(this)
-                    .setTitle("v0.9.8 SD path diagnostics")
-                    .setMessage(result)
+                    .setTitle(errors.isEmpty() ? "Camera files deleted" : "SD deletion stopped")
+                    .setMessage(details)
                     .setPositiveButton("OK", null)
                     .setNeutralButton("Copy details", (dialog,which) -> {
                         android.content.ClipboardManager clipboard =
                             (android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
-                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("SD diagnostic", result));
-                        toast("Diagnostic copied");
+                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("SD deletion result", details));
+                        toast("Details copied");
                     }).show();
             });
         });

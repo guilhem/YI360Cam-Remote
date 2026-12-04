@@ -92,9 +92,75 @@ public final class CameraSdDelete {
         throw new IOException(diagnostic);
     }
 
-    /** Kept as a hard guard against accidental use of the old delete workflow. */
+    /**
+     * Delete exactly one user-selected file. A read-only GET_MEDIAINFO check
+     * must positively identify the file first. Never retry the destructive
+     * command automatically: a timeout may mean the deletion succeeded.
+     */
     public static void delete(android.content.Context context, String address) throws Exception {
-        diagnose(context, address);
+        MediaTransfer.validate(address);
+        URI uri = URI.create(address);
+        String raw = uri.getRawPath();
+        String relative = raw.substring("/DCIM/".length());
+        if (!relative.matches("[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)+\\.[A-Za-z0-9]+") ||
+                relative.contains("..") || relative.contains("%") || relative.contains("\\\\"))
+            throw new IOException("Unsafe camera media path");
+        String filename = MediaTransfer.name(address);
+        String cameraPath = "/tmp/SD0/DCIM/" + relative;
+        // The V10 itself verified this mapping with GET_MEDIAINFO for a file
+        // in DCIM/100MEDIA; require the per-file GET_MEDIAINFO match below.
+        if (!httpFileExists(address))
+            throw new IOException("Selected file is missing from HTTP gallery: " + filename);
+
+        CameraDebugLog.add(context, "v0.9.9 single-file delete requested: " + cameraPath);
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(HOST, 7878), 5000);
+            socket.setSoTimeout(6000);
+            InputStream in = socket.getInputStream();
+            OutputStream out = socket.getOutputStream();
+            JSONObject auth = command(in, out, 0, 257, null);
+            requireSuccess(auth, "authenticate");
+            int token = auth.getInt("param");
+            try {
+                JSONObject device = command(in, out, token, 11, null);
+                requireSuccess(device, "read device information");
+                if (!"/tmp/SD0/AMBA".equals(device.optString("media_folder")))
+                    throw new IOException("Unexpected SD layout; refusing deletion: " + device.optString("media_folder"));
+
+                JSONObject before = command(in, out, token, 1026, cameraPath);
+                CameraDebugLog.add(context, "GET_MEDIAINFO before " + filename + ": " + CameraDebugLog.safeJson(before));
+                requireSuccess(before, "verify selected camera file (1026)");
+                long expectedSize = before.optLong("size", -1);
+                String type = before.optString("media_type", "");
+                boolean image = MediaTransfer.isImage(address);
+                if (expectedSize <= 0 || !(image ? "img".equals(type) : "video".equals(type) || "vid".equals(type)))
+                    throw new IOException("Camera returned unexpected media info for " + filename + ": " + before);
+
+                // AMBA_DEL 1281 with JSON-string param; no wildcard or directory deletes.
+                JSONObject result;
+                try {
+                    result = command(in, out, token, 1281, cameraPath);
+                } catch (Exception ex) {
+                    CameraDebugLog.add(context, "DELETE response unknown for " + filename + ": " + ex);
+                    throw new IOException("Delete response unknown for " + filename + ". Do not retry yet; refresh the gallery to check whether it was deleted.", ex);
+                }
+                CameraDebugLog.add(context, "DELETE 1281 " + filename + ": " + CameraDebugLog.safeJson(result));
+                requireSuccess(result, "delete " + filename + " (1281)");
+
+                // Check camera control API first; do not interpret an HTTP cache hit as proof.
+                JSONObject after = command(in, out, token, 1026, cameraPath);
+                CameraDebugLog.add(context, "GET_MEDIAINFO after " + filename + ": " + CameraDebugLog.safeJson(after));
+                if (after.optInt("rval", 0) == 0)
+                    throw new IOException("Camera acknowledged delete but still reports " + filename + " as present; refresh before retrying");
+                if (after.optInt("rval", 0) != -26)
+                    throw new IOException("Camera acknowledged delete but verification was inconclusive: " + after);
+
+                // A successful 1026 missing-file reply verifies camera-side removal.
+                CameraDebugLog.add(context, "Confirmed removed from SD using GET_MEDIAINFO: " + filename);
+            } finally {
+                try { command(in, out, token, 258, null); } catch (Exception ignored) {}
+            }
+        }
     }
 
     /** SD location is taken from command 11, not guessed from PWD=/ . */
