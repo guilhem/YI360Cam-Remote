@@ -2,9 +2,8 @@
 <androidx.media3.ui.PlayerView
     xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
-    android:id="@+id/live_panorama_player"
     android:layout_width="match_parent"
-    android:layout_height="210dp"
+    android:layout_height="match_parent"
     android:background="#000000"
     app:surface_type="spherical_gl_surface_view"
-    app:use_controller="false" />
+    app:use_controller="false"/>
