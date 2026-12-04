@@ -70,47 +70,60 @@ public final class CameraSdDelete {
                         + "LS(1282)=" + ls);
                 }
 
-                // Locate the selected file within a camera-advertised SD mount.
-                // HTTP /DCIM does not establish which internal mount maps to that URL.
-                // Never delete unless LS identifies the exact selected filename.
+                // v0.9.7: -26 means invalid path on Ambarella; do not assume
+                // that HTTP /DCIM maps to media_folder/DCIM.
+                // Probe only small known directories with read-only CD/LS commands.
+                // No delete command is sent unless an exact filename appears in LS.
                 String cameraPath = null;
-                String parent = root.substring(0, root.lastIndexOf('/'));
-                String[] roots = { root, parent };
-                StringBuilder diagnostics = new StringBuilder();
-                for (String candidateRoot : roots) {
+                String[] candidates = {
+                    root,
+                    root + "/" + relative.substring(0, relative.lastIndexOf('/')),
+                    root + "/" + folder,
+                    root.substring(0, root.lastIndexOf('/')) + "/" + folder,
+                    root.substring(0, root.lastIndexOf('/')) + "/DCIM",
+                    "/DCIM/" + relative.substring(0, relative.lastIndexOf('/')),
+                    "/DCIM"
+                };
+                StringBuilder diagnostics = new StringBuilder("v0.9.7 read-only path tests: ");
+                java.util.Set<String> tested = new java.util.LinkedHashSet<>();
+                for (String directory : candidates) {
                     if (cameraPath != null) break;
-                    if (!candidateRoot.startsWith("/tmp/SD0/") &&
-                        !candidateRoot.equals("/tmp/SD0") &&
-                        !candidateRoot.startsWith("/mnt/")) continue;
-                    String directory = candidateRoot + "/" + folder;
+                    if (!tested.add(directory)) continue;
                     try {
                         JSONObject cd = command(in, out, token, 1283, directory);
                         CameraDebugLog.add(context, "CD " + directory + ": " + CameraDebugLog.safeJson(cd));
                         if (cd.optInt("rval", -999) != 0) {
-                            diagnostics.append("CD ").append(directory).append(": ").append(cd.optInt("rval")).append("; ");
+                            diagnostics.append("CD ").append(directory).append("=")
+                                .append(cd.optInt("rval", -999)).append("; ");
                             continue;
                         }
-                        // Reference Ambarella clients specify a type and pagination fields.
-                        for (String mediaType : new String[] {"photo", "video"}) {
+                        diagnostics.append("CD ").append(directory).append("=OK; ");
+                        // This shape matches Ambarella's reference RemoteCam client.
+                        // Use 10, not 100, to avoid firmware-specific limit errors.
+                        String expectedType = MediaTransfer.isVideo(address) ? "video" : "photo";
+                        for (String mediaType : new String[]{expectedType, "all"}) {
                             JSONObject req = new JSONObject();
                             req.put("msg_id", 1282); req.put("token", token);
-                            req.put("type", mediaType); req.put("param", 100);
+                            req.put("type", mediaType); req.put("param", 10);
                             req.put("start_uid", 0);
                             JSONObject listing = commandObject(in, out, req);
-                            CameraDebugLog.add(context, "LS " + mediaType + " in " + directory + ": " + CameraDebugLog.safeJson(listing));
+                            CameraDebugLog.add(context, "LS " + mediaType + " " + directory + ": " + CameraDebugLog.safeJson(listing));
+                            diagnostics.append("LS ").append(mediaType).append("=")
+                                .append(listing.optInt("rval", -999)).append("; ");
                             if (listing.optInt("rval", -999) == 0 && containsFile(listing, name)) {
                                 cameraPath = directory + "/" + name;
                                 break;
                             }
-                            diagnostics.append("LS ").append(mediaType).append(" ")
-                                .append(directory).append(": ").append(listing.optInt("rval", -999)).append("; ");
                         }
                     } catch (Exception ex) {
-                        diagnostics.append(directory).append(": ").append(ex.getMessage()).append("; ");
+                        diagnostics.append(directory).append(" error: ")
+                            .append(ex.getClass().getSimpleName()).append("; ");
                     }
                 }
                 if (cameraPath == null) {
-                    throw new IOException("v0.9.6: Camera SD file listing did not verify the selected file. " + diagnostics);
+                    // This intentionally blocks deletion until firmware has proved the exact
+                    // filename; HTTP paths alone are not safe filesystem delete targets.
+                    throw new IOException("v0.9.7: Exact SD path not verified. " + diagnostics);
                 }
                 CameraDebugLog.add(context, "Verified selected file on SD: " + cameraPath);
                 JSONObject result = command(in, out, token, 1281, cameraPath);
