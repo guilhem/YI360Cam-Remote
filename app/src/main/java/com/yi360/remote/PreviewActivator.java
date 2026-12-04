@@ -7,6 +7,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
 /** Enables the camera's RTSP viewfinder in standby via its JSON TCP control API. */
@@ -64,6 +66,76 @@ public final class PreviewActivator {
             // successful authentication alone is the heartbeat signal.
             try { issue(input, output, token, 258); } catch (Exception ignored) { }
         }
+    }
+
+    /** Silent HTTP reachability heartbeat. Does not authenticate or change camera mode. */
+    public static void httpPing() throws Exception {
+        HttpURLConnection c = (HttpURLConnection)new URL("http://" + HOST + "/DCIM/").openConnection();
+        c.setConnectTimeout(2600); c.setReadTimeout(2600);
+        c.setUseCaches(false);
+        try {
+            int response = c.getResponseCode();
+            if (response < 200 || response >= 400)
+                throw new IOException("Camera HTTP " + response);
+            try (InputStream in = c.getInputStream()) {
+                // Consume a small portion to complete the request without fetching camera media.
+                byte[] b = new byte[256]; in.read(b);
+            }
+        } finally { c.disconnect(); }
+    }
+
+    /** Read-only best-effort V10 information; these Ambarella commands are unverified on V10. */
+    public static String readCameraInfo() throws Exception {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(HOST, 7878), 4500);
+            socket.setSoTimeout(3500);
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+            int token = authenticate(input, output);
+            String battery = "Unavailable", capacity = "Unavailable", free = "Unavailable";
+            String firmware = "Unavailable", model = "YI 360 VR V10";
+            try {
+                JSONObject v = issue(input, output, token, 13);
+                if (v.optInt("rval", -1) == 0) {
+                    Object level = v.opt("level");
+                    if (level == null) level = v.opt("param");
+                    if (level instanceof Number) battery = level + "%";
+                    else if (level != null && String.valueOf(level).matches("\\d{1,3}")) battery = level + "%";
+                    else if (v.has("type")) battery = v.optString("type", "Unavailable") + " (percentage unavailable)";
+                }
+            } catch (Exception ignored) { }
+            try {
+                JSONObject v = issueWithType(input, output, token, 5, "total");
+                if (v.optInt("rval", -1) == 0 && v.opt("param") instanceof Number)
+                    capacity = formatCapacity(v.getLong("param"));
+            } catch (Exception ignored) { }
+            try {
+                JSONObject v = issueWithType(input, output, token, 5, "free");
+                if (v.optInt("rval", -1) == 0 && v.opt("param") instanceof Number)
+                    free = formatCapacity(v.getLong("param"));
+            } catch (Exception ignored) { }
+            try {
+                JSONObject v = issue(input, output, token, 11);
+                if (v.optInt("rval", -1) == 0) {
+                    model = v.optString("model", model);
+                    firmware = v.optString("firmwareVersion", v.optString("fw_ver", "Unavailable"));
+                }
+            } catch (Exception ignored) { }
+            try { issue(input, output, token, 258); } catch (Exception ignored) { }
+            return "Model: " + model + "\nBattery: " + battery
+                + "\nSD card total: " + capacity + "\nSD card free: " + free
+                + "\nFirmware: " + firmware
+                + "\n\nValues marked unavailable are not confirmed by this camera firmware.";
+        }
+    }
+
+    private static String formatCapacity(long value) {
+        // Ambarella GET_SPACE typically uses KiB, but units vary by firmware.
+        return String.format(java.util.Locale.US, "%,d (camera-reported units)", value);
+    }
+    private static JSONObject issueWithType(InputStream input, OutputStream output, int token, int id, String type) throws Exception {
+        JSONObject cmd = new JSONObject(); cmd.put("msg_id", id); cmd.put("token", token); cmd.put("type", type);
+        send(output, cmd); return readJson(input, id);
     }
 
     /** Camera-side cleanup: 260 stops the viewfinder; 258 releases the control session. */

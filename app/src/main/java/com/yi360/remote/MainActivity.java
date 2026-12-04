@@ -21,6 +21,7 @@ import android.view.View;
 import android.widget.ArrayAdapter;
 import android.widget.PopupMenu;
 import android.widget.CheckBox;
+import android.widget.ProgressBar;
 import android.content.SharedPreferences;
 import android.net.Network;
 import android.widget.Button;
@@ -42,6 +43,8 @@ import androidx.media3.ui.PlayerView;
 
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -58,23 +61,31 @@ public class MainActivity extends Activity {
     private Button previewToggle, shutter, videoButton, timerButton;
     private ScrollView homeScroll;
     private boolean activityVisible = false, cameraBusy = false, previewWanted = false;
-    private boolean idleKeepaliveEnabled = true;
+    // Silent HTTP keepalive is automatic while the camera is idle. No user toggle.
+    private volatile boolean keepaliveInProgress = false;
+    private volatile boolean pendingPreviewStart = false;
     private static final long HEARTBEAT_INTERVAL_MS = 20000L;
     private int consecutiveFailures = 0;
+    private int rtspRetries = 0;
+    private static final int MAX_RTSP_RETRIES = 3;
     private final Runnable heartbeat = new Runnable() {
         @Override public void run() {
             if (!activityVisible || isFinishing() || isDestroyed()) return;
             if (shouldHeartbeat()) {
                 cameraQueue.execute(() -> {
                     if (!shouldHeartbeat()) return;
+                    keepaliveInProgress = true;
                     try {
-                        PreviewActivator.ping();
+                        // Does not open an authenticated 7878 session (which caused beeps).
+                        // Success proves the camera's HTTP server is responding; on-device
+                        // testing determines whether it resets the Wi-Fi idle timer.
+                        PreviewActivator.httpPing();
                         consecutiveFailures = 0;
                         runOnUiThread(() -> showConnection(true));
                     } catch (Exception ex) {
                         consecutiveFailures++;
                         runOnUiThread(() -> showConnection(false));
-                    }
+                    } finally { keepaliveInProgress = false; }
                 });
             }
             ui.postDelayed(this, HEARTBEAT_INTERVAL_MS);
@@ -99,11 +110,10 @@ public class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        idleKeepaliveEnabled = getPreferences(MODE_PRIVATE).getBoolean("idle_keepalive", true);
         buildHome();
     }
     private boolean shouldHeartbeat() {
-        return activityVisible && idleKeepaliveEnabled && !cameraBusy && !recording
+        return activityVisible && !cameraBusy && !recording
             && !starting && player == null && !previewWanted;
     }
     private void showConnection(boolean connected) {
@@ -155,7 +165,9 @@ public class MainActivity extends Activity {
         LinearLayout previewActions = new LinearLayout(this); previewActions.setOrientation(LinearLayout.HORIZONTAL);
         previewPanel.addView(previewActions);
         previewToggle = button("Preview ON"); previewActions.addView(previewToggle, new LinearLayout.LayoutParams(0, dp(54), 1));
-        previewToggle.setOnClickListener(v -> { if (previewWanted || starting || player != null) stopPreview(); else startPreview(); });
+        previewToggle.setOnClickListener(v -> {
+            if (previewWanted || starting || player != null) stopPreview(); else startPreview();
+        });
         Button fullButton = button("⛶ Fullscreen"); previewActions.addView(fullButton, new LinearLayout.LayoutParams(0, dp(54), 1));
         fullButton.setOnClickListener(v -> toggleFullscreen());
         Button resetButton = button("↺ Reset"); previewActions.addView(resetButton, new LinearLayout.LayoutParams(0, dp(54), 1));
@@ -199,14 +211,9 @@ public class MainActivity extends Activity {
             menu.show();
         });
         LinearLayout nav = new LinearLayout(this); nonPreviewControls.addView(nav);
-        Button camera = button("📷 Camera"); nav.addView(camera, new LinearLayout.LayoutParams(0, dp(72), 1));
         Button gallery = button("▦ Gallery"); nav.addView(gallery, new LinearLayout.LayoutParams(0, dp(72), 1));
         Button settings = button("⚙ Settings"); nav.addView(settings, new LinearLayout.LayoutParams(0, dp(72), 1));
-        camera.setTextSize(15); gallery.setTextSize(15); settings.setTextSize(15);
-        camera.setOnClickListener(v -> {
-            if (!recording) { videoMode = false; updateCaptureButton(); }
-            homeScroll.smoothScrollTo(0, 0); status("Camera controls ready");
-        });
+        gallery.setTextSize(17); settings.setTextSize(17);
         gallery.setOnClickListener(v -> { stopPreview(); startActivity(new Intent(this, GalleryActivity.class)); });
         settings.setOnClickListener(v -> { stopPreview(); showSettings(); });
         updateCaptureButton(); showConnection(false);
@@ -273,37 +280,59 @@ public class MainActivity extends Activity {
         starting = true; final int id = ++generation;
         showConnection(true);
         previewToggle.setText("Preview OFF"); status("Activating camera live viewfinder...");
+        rtspRetries = 0;
         cameraQueue.execute(() -> {
             try {
                 String uri = PreviewActivator.enable();
                 runOnUiThread(() -> {
-                    if (id != generation || isFinishing() || isDestroyed()) return;
+                    if (id != generation || !previewWanted || isFinishing() || isDestroyed()) return;
                     starting = false;
-                    try {
-                        player = new ExoPlayer.Builder(this).build();
-                        previewView.setPlayer(player);
-                        player.addListener(new Player.Listener() {
-                            @Override public void onPlaybackStateChanged(int state) {
-                                if (id != generation) return;
-                                if (state == Player.STATE_READY) status("Live panorama connected — swipe to look around");
-                                if (state == Player.STATE_BUFFERING) status("Buffering preview...");
-                            }
-                            @Override public void onPlayerError(PlaybackException error) {
-                                if (id != generation) return;
-                                status("Preview error: " + error.getErrorCodeName() + " — " + error.getMessage());
-                                ui.post(() -> { if (id == generation) stopPreview(); });
-                            }
-                        });
-                        player.setMediaSource(new RtspMediaSource.Factory().setForceUseRtpTcp(true)
-                            .createMediaSource(MediaItem.fromUri(uri)));
-                        player.prepare(); player.play();
-                    } catch (Exception ex) { stopPreview(); status("Preview failed: " + ex.getMessage()); }
+                    openRtspPlayer(uri, id);
                 });
             } catch (Exception ex) {
                 runOnUiThread(() -> { if (id == generation) { stopPreview(); status("Preview activation failed: " + ex.getMessage()); } });
             }
         });
     }
+    /** Retry RTSP only; do NOT re-authenticate or tear down the camera on buffering errors. */
+    private void openRtspPlayer(String uri, int id) {
+        if (id != generation || !previewWanted || isFinishing() || isDestroyed()) return;
+        if (player != null) { previewView.setPlayer(null); player.release(); player = null; }
+        try {
+            ExoPlayer candidate = new ExoPlayer.Builder(this).build();
+            player = candidate;
+            previewView.setPlayer(candidate);
+            candidate.addListener(new Player.Listener() {
+                @Override public void onPlaybackStateChanged(int state) {
+                    if (id != generation || player != candidate) return;
+                    if (state == Player.STATE_READY) { rtspRetries = 0; status("Live panorama connected — swipe to look around"); }
+                    else if (state == Player.STATE_BUFFERING) status("Connecting to camera video stream...");
+                }
+                @Override public void onPlayerError(PlaybackException error) {
+                    if (id != generation || player != candidate || !previewWanted) return;
+                    if (rtspRetries < MAX_RTSP_RETRIES) {
+                        int attempt = ++rtspRetries;
+                        status("Retrying video stream (" + attempt + "/" + MAX_RTSP_RETRIES + ")...");
+                        // Wait for camera viewfinder to finish bringing its RTSP endpoint up.
+                        ui.postDelayed(() -> {
+                            if (id == generation && previewWanted && player == candidate)
+                                openRtspPlayer(uri, id);
+                        }, 1000L * attempt);
+                    } else {
+                        status("RTSP connection failed: " + error.getErrorCodeName());
+                        stopPreview();
+                    }
+                }
+            });
+            candidate.setMediaSource(new RtspMediaSource.Factory().setForceUseRtpTcp(true)
+                .createMediaSource(MediaItem.fromUri(uri)));
+            candidate.prepare(); candidate.play();
+        } catch (Exception ex) {
+            status("Preview stream error: " + ex.getMessage());
+            stopPreview();
+        }
+    }
+
     private boolean stopLocalPreview() {
         boolean active = starting || player != null;
         ++generation; starting = false;
@@ -350,46 +379,53 @@ public class MainActivity extends Activity {
         cameraQueue.execute(() -> {
             if (!shouldHeartbeat()) return;
             boolean connected;
-            try { PreviewActivator.ping(); connected = true; }
+            try { PreviewActivator.httpPing(); connected = true; }
             catch (Exception ignored) { connected = false; }
             final boolean online = connected;
             runOnUiThread(() -> showConnection(online));
         });
     }
     private void showSettings() {
-        LinearLayout settings = column(); settings.setPadding(dp(22), dp(20), dp(22), dp(16)); settings.setBackgroundColor(BG);
-        TextView title = text("Camera & App Settings", 23, WHITE); settings.addView(title);
-        TextView info = text("Camera: 192.168.42.1\nApp version: " + BuildConfig.VERSION_NAME +
-            "\nMedia downloads: DCIM/Yi360\n\nBattery, storage, ISO, exposure, white balance and resolution controls require verified firmware APIs. They are not yet adjustable from this app.", 15, SUBTLE);
-        settings.addView(info);
-        Button wifi = button("Open Wi-Fi settings"); settings.addView(wifi);
+        ScrollView scroller = new ScrollView(this);
+        LinearLayout settings = column(); settings.setPadding(dp(20), dp(18), dp(20), dp(20));
+        settings.setBackgroundColor(BG); scroller.addView(settings);
+        TextView title = text("Settings", 24, WHITE); title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        settings.addView(title);
+        settings.addView(text("CAMERA INFORMATION", 13, ACCENT));
+        TextView cameraDetails = text("Connect to camera Wi-Fi, then tap Refresh camera information.", 15, SUBTLE);
+        settings.addView(cameraDetails);
+        Button refresh = button("↻ Refresh camera information"); settings.addView(refresh,
+            new LinearLayout.LayoutParams(-1, dp(56)));
+        refresh.setOnClickListener(v -> {
+            cameraDetails.setText("Reading camera information..."); refresh.setEnabled(false);
+            cameraQueue.execute(() -> {
+                String details;
+                try { details = PreviewActivator.readCameraInfo(); }
+                catch (Exception ex) { details = "Unable to read camera information: " + ex.getMessage(); }
+                final String result = details;
+                runOnUiThread(() -> { cameraDetails.setText(result); refresh.setEnabled(true); });
+            });
+        });
+        settings.addView(text("CONNECTION", 13, ACCENT));
+        Button wifi = button("Open Android Wi-Fi settings"); settings.addView(wifi, new LinearLayout.LayoutParams(-1, dp(56)));
         wifi.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)));
-        Button copy = button("Copy camera Wi-Fi password"); settings.addView(copy);
+        Button copy = button("Copy camera Wi-Fi password"); settings.addView(copy, new LinearLayout.LayoutParams(-1, dp(56)));
         copy.setOnClickListener(v -> {
             ClipboardManager clipboard = (ClipboardManager)getSystemService(Context.CLIPBOARD_SERVICE);
             clipboard.setPrimaryClip(ClipData.newPlainText("YI password", "1234567890"));
             android.widget.Toast.makeText(this, "Password copied", android.widget.Toast.LENGTH_SHORT).show();
         });
-        TextView updateStatus = text("Updates require internet access (not the camera Wi-Fi)", 13, SUBTLE);
-        settings.addView(updateStatus);
-        Button updates = button("Check for app updates"); settings.addView(updates);
+        settings.addView(text("APP", 13, ACCENT));
+        settings.addView(text("Version: " + BuildConfig.VERSION_NAME + "\nDownloads: DCIM/Yi360", 14, SUBTLE));
+        TextView updateStatus = text("Updates require internet access", 12, SUBTLE); settings.addView(updateStatus);
+        Button updates = button("Check for app updates"); settings.addView(updates, new LinearLayout.LayoutParams(-1, dp(56)));
         updates.setOnClickListener(v -> AppUpdater.checkForUpdate(this, updateStatus));
-        CheckBox keepAlive = new CheckBox(this);
-        keepAlive.setText("Keep camera Wi-Fi awake while idle (experimental)");
-        keepAlive.setTextColor(WHITE);
-        keepAlive.setChecked(idleKeepaliveEnabled);
-        settings.addView(keepAlive);
-        TextView heartbeatNote = text("Uses an authenticated heartbeat about every 20 seconds while the app is open and the camera is idle. Paused during preview, capture and recording. Disable if the camera stays in App Connected mode.", 13, SUBTLE);
-        settings.addView(heartbeatNote);
-        keepAlive.setOnCheckedChangeListener((b, enabled) -> {
-            idleKeepaliveEnabled = enabled;
-            getPreferences(MODE_PRIVATE).edit().putBoolean("idle_keepalive", enabled).apply();
-            if (enabled) checkCameraConnection();
-        });
-        Button close = button("Back to camera"); settings.addView(close);
-        AlertDialog dialog = new AlertDialog.Builder(this).setView(settings).create();
+        Button close = button("Done"); settings.addView(close, new LinearLayout.LayoutParams(-1, dp(56)));
+        AlertDialog dialog = new AlertDialog.Builder(this).setView(scroller).create();
         close.setOnClickListener(v -> { dialog.dismiss(); checkCameraConnection(); });
         dialog.show();
+        // Refresh automatically once on opening; unknown commands are reported as unavailable.
+        refresh.performClick();
     }
     @Override public void onBackPressed() {
         if (fullScreen) { toggleFullscreen(); return; }
@@ -400,7 +436,6 @@ public class MainActivity extends Activity {
         activityVisible = true;
         ui.removeCallbacks(heartbeat);
         ui.post(heartbeat);
-        checkCameraConnection();
     }
     @Override protected void onPause() {
         activityVisible = false;

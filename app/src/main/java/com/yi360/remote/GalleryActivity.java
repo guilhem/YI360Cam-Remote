@@ -8,6 +8,11 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Matrix;
+import android.graphics.Rect;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.security.MessageDigest;
 import android.graphics.Color;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
@@ -60,6 +65,17 @@ public class GalleryActivity extends Activity {
     private boolean videoTab = false, selecting = false;
     private String pendingLegacyUrl;
     private volatile boolean destroyed = false;
+    private final Set<String> requestedThumbnails = new HashSet<>();
+    private static final class ThumbRequest {
+        final String url; final View view; final ImageView image; final TextView overlay;
+        ThumbRequest(String u, View v, ImageView i, TextView o) {
+            url=u; view=v; image=i; overlay=o;
+        }
+    }
+    private final List<ThumbRequest> deferredThumbnails = new ArrayList<>();
+    private ScrollView galleryScroll;
+    private static final int THUMB_WIDTH = 240, THUMB_HEIGHT = 120;
+
     @Override public void onCreate(Bundle state) { super.onCreate(state); build(); discover(); }
     private int dp(int x) { return (int)(x * getResources().getDisplayMetrics().density + .5f); }
     private TextView label(String t, int sp) {
@@ -71,7 +87,7 @@ public class GalleryActivity extends Activity {
         b.setTextColor(Color.WHITE); b.setBackgroundTintList(android.content.res.ColorStateList.valueOf(CARD)); return b;
     }
     private void build() {
-        ScrollView scroll = new ScrollView(this);
+        ScrollView scroll = new ScrollView(this); galleryScroll = scroll;
         root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(12), dp(10), dp(12), dp(12)); root.setBackgroundColor(BG);
         scroll.addView(root); setContentView(scroll);
@@ -98,6 +114,7 @@ public class GalleryActivity extends Activity {
         progress = label("Downloads go to DCIM/Yi360", 12); root.addView(progress);
         Button refresh = button("↻ Refresh gallery"); root.addView(refresh); refresh.setOnClickListener(v -> discover());
         grid = new GridLayout(this); grid.setColumnCount(2); root.addView(grid);
+        scroll.getViewTreeObserver().addOnScrollChangedListener(this::loadVisibleThumbnails);
     }
     private List<String> visible() {
         List<String> list = new ArrayList<>();
@@ -167,10 +184,12 @@ public class GalleryActivity extends Activity {
     }
     private void render() {
         grid.removeAllViews();
+        requestedThumbnails.clear(); deferredThumbnails.clear();
         List<String> files = visible();
         progress.setText(selected.size() + " selected • " + (videoTab ? "Videos" : "Photos") + " • DCIM/Yi360");
         if (files.isEmpty()) { grid.addView(label("No " + (videoTab ? "videos" : "photos") + " found", 15)); return; }
         for (String url : files) addTile(url);
+        grid.post(this::loadVisibleThumbnails);
     }
     private void addTile(String url) {
         boolean video = MediaTransfer.isVideo(url);
@@ -197,41 +216,76 @@ public class GalleryActivity extends Activity {
         });
         Button save = button("↓ Save"); tile.addView(save);
         save.setOnClickListener(v -> downloadList(java.util.Collections.singletonList(url)));
+        // First show any existing cached thumbnail immediately without opening the camera file.
+        Bitmap cached = readCachedThumbnail(url);
+        if (cached != null) image.setImageBitmap(cached);
+        else deferredThumbnails.add(new ThumbRequest(url, frame, image, overlay));
+    }
+    private File thumbFile(String url) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(url.getBytes("UTF-8"));
+            StringBuilder key = new StringBuilder();
+            for (byte b : digest) key.append(String.format(java.util.Locale.US, "%02x", b & 255));
+            File dir = new File(getCacheDir(), "yi360_thumbs");
+            if (!dir.exists()) dir.mkdirs();
+            return new File(dir, key.toString() + ".jpg");
+        } catch (Exception e) { return new File(getCacheDir(), Integer.toHexString(url.hashCode()) + ".jpg"); }
+    }
+    private Bitmap readCachedThumbnail(String url) {
+        File f = thumbFile(url);
+        return f.isFile() ? BitmapFactory.decodeFile(f.getAbsolutePath()) : null;
+    }
+    private void loadVisibleThumbnails() {
+        if (destroyed) return;
+        java.util.Iterator<ThumbRequest> it = deferredThumbnails.iterator();
+        while (it.hasNext()) {
+            ThumbRequest t = it.next();
+            Rect visible = new Rect();
+            if (t.view.getGlobalVisibleRect(visible) && visible.height() > 0) {
+                requestThumbnail(t.url, t.image, t.overlay);
+                it.remove();
+            }
+        }
+    }
+    private void requestThumbnail(String url, ImageView image, TextView overlay) {
+        if (!requestedThumbnails.add(url)) return;
         jobs.execute(() -> {
             Bitmap thumb = null;
             try {
-                HttpURLConnection head = (HttpURLConnection)new URL(url).openConnection();
-                head.setRequestMethod("HEAD"); head.setConnectTimeout(2500); head.setReadTimeout(2500);
-                try {
-                    if (head.getResponseCode() == 200) {
-                        long length = head.getContentLengthLong();
-                        if (length > 0) {
-                            final String filesize = length >= 1048576
-                                ? String.format(java.util.Locale.US, "%.1f MB", length / 1048576.0)
-                                : (length / 1024) + " KB";
-                            runOnUiThread(() -> { if (!destroyed) file.setText(MediaTransfer.name(url) + " • " + filesize); });
-                        }
-                    }
-                } finally { head.disconnect(); }
-            } catch (Exception ignored) { /* HEAD not supported by all camera servers */ }
-            try {
-                if (video) {
+                if (MediaTransfer.isVideo(url)) {
                     MediaMetadataRetriever r = new MediaMetadataRetriever();
-                    try { r.setDataSource(url, new java.util.HashMap<String, String>());
-                          thumb = r.getFrameAtTime(1000000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC); }
-                    finally { r.release(); }
+                    try {
+                        r.setDataSource(url, new java.util.HashMap<String, String>());
+                        thumb = r.getScaledFrameAtTime(1000000L,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC, THUMB_WIDTH, THUMB_HEIGHT);
+                    } finally { r.release(); }
                 } else {
                     HttpURLConnection conn = (HttpURLConnection)new URL(url).openConnection();
-                    conn.setConnectTimeout(5000); conn.setReadTimeout(8000);
+                    conn.setConnectTimeout(3500); conn.setReadTimeout(10000);
                     try (InputStream in = conn.getInputStream()) {
-                        BitmapFactory.Options opt = new BitmapFactory.Options(); opt.inSampleSize = 12;
+                        BitmapFactory.Options opt = new BitmapFactory.Options(); opt.inSampleSize = 24;
                         thumb = BitmapFactory.decodeStream(in, null, opt);
                     } finally { conn.disconnect(); }
                 }
-            } catch (Exception ignored) { /* some camera formats/servers don't support HTTP thumbnail extraction */ }
+                if (thumb != null) {
+                    float scale = Math.min(THUMB_WIDTH / (float)thumb.getWidth(), THUMB_HEIGHT / (float)thumb.getHeight());
+                    if (scale < 1) {
+                        Bitmap smaller = Bitmap.createScaledBitmap(thumb,
+                            Math.max(1, Math.round(thumb.getWidth() * scale)),
+                            Math.max(1, Math.round(thumb.getHeight() * scale)), true);
+                        if (smaller != thumb) { thumb.recycle(); thumb = smaller; }
+                    }
+                    try (FileOutputStream output = new FileOutputStream(thumbFile(url))) {
+                        thumb.compress(Bitmap.CompressFormat.JPEG, 70, output);
+                    }
+                }
+            } catch (Exception ignored) { /* Invalid/unavailable camera frame: keep tile placeholder */ }
             final Bitmap result = thumb;
-            if (result != null) runOnUiThread(() -> { if (!destroyed) image.setImageBitmap(result); });
-            else if (video) runOnUiThread(() -> overlay.setText("▶ 360 VIDEO"));
+            runOnUiThread(() -> {
+                if (destroyed) { if (result != null) result.recycle(); return; }
+                if (result != null) image.setImageBitmap(result);
+                else if (MediaTransfer.isVideo(url)) overlay.setText("▶ 360 VIDEO");
+            });
         });
     }
     private void playVideo(String address) {
