@@ -22,8 +22,11 @@ YI 360 Remote connects to your camera over Wi-Fi so you can take pictures, recor
 
 1. Download the APK from the GitHub release linked above.
 2. Allow installation from this source if Android requests permission.
-3. Install and open **YI 360 Remote**.
-4. Enable your YI 360 camera's Wi-Fi and connect your phone to its network.
+3. Install **YI 360 Remote** on your Android phone.
+4. **Turn on the YI 360 VR camera.** Use the physical buttons on the camera to navigate its screen/menu and **enable Wi-Fi**. Use the up/down buttons to navigate and the power/shutter/OK button to confirm.
+5. On your phone, open **Android Settings → Wi-Fi** and connect to the network broadcast by your YI 360 camera. The Wi-Fi network name can differ between cameras.
+6. If Android warns **“Connected without internet”** or asks whether to stay connected, **stay connected to the camera's Wi-Fi**. This is normal: the camera's Wi-Fi provides a direct local connection, not internet service.
+7. Open **YI 360 Remote** and confirm it displays **Camera Connected**.
 
 ### Google Play Protect notice
 
