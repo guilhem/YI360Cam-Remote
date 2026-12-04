@@ -170,7 +170,9 @@ public class MainActivity extends Activity {
     private void enableInsets(View content, int baseBottomDp) {
         ViewCompat.setOnApplyWindowInsetsListener(content, (view, insets) -> {
             int bottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom;
-            view.setPadding(view.getPaddingLeft(), view.getPaddingTop(), view.getPaddingRight(), dp(baseBottomDp) + bottom);
+            int top = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top;
+            // Respect Android's status bar so the heading never overlaps system icons.
+            view.setPadding(view.getPaddingLeft(), dp(3) + top, view.getPaddingRight(), dp(baseBottomDp) + bottom);
             return insets;
         });
         ViewCompat.requestApplyInsets(content);
@@ -193,7 +195,10 @@ public class MainActivity extends Activity {
         page = column(); page.setPadding(dp(14), dp(6), dp(14), dp(8)); page.setBackgroundColor(BG);
         scroll.addView(page); setContentView(scroll); enableInsets(page, 12);
         TextView brand = text("◉  YI 360 REMOTE", 23, WHITE);
-        brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD); page.addView(brand);
+        brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        brand.setGravity(Gravity.CENTER);
+        brand.setPadding(dp(4), dp(3), dp(4), dp(3));
+        page.addView(brand);
         LinearLayout deviceRow = new LinearLayout(this); deviceRow.setOrientation(LinearLayout.HORIZONTAL);
         page.addView(deviceRow);
         batteryIndicator = text("▣ --", 15, ACCENT);
@@ -228,7 +233,7 @@ public class MainActivity extends Activity {
             }
         };
         gestureGuard.addView(previewView, new FrameLayout.LayoutParams(-1, -1));
-        previewPanel.addView(gestureGuard, new LinearLayout.LayoutParams(-1, dp(220)));
+        previewPanel.addView(gestureGuard, new LinearLayout.LayoutParams(-1, dp(208)));
         TextView hint = text("Swipe to look around • Pinch to zoom where supported", 12, SUBTLE);
         previewPanel.addView(hint);
         LinearLayout previewActions = new LinearLayout(this); previewActions.setOrientation(LinearLayout.HORIZONTAL);
