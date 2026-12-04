@@ -101,7 +101,7 @@ public class GalleryActivity extends Activity {
         photos.setOnClickListener(v -> { videoTab = false; render(); });
         videos.setOnClickListener(v -> { videoTab = true; render(); });
         LinearLayout actions = new LinearLayout(this); root.addView(actions);
-        Button selectAll = button("Select all"), clear = button("Deselect all");
+        Button selectAll = button("Select all"), clear = button("Clear");
         Button download = button("↓ Download selected");
         actions.addView(selectAll, new LinearLayout.LayoutParams(0, dp(58), 1));
         actions.addView(clear, new LinearLayout.LayoutParams(0, dp(58), 1));
