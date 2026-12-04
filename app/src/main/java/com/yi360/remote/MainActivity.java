@@ -19,6 +19,10 @@ import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.ArrayAdapter;
+import android.widget.PopupMenu;
+import android.widget.CheckBox;
+import android.content.SharedPreferences;
+import android.net.Network;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -26,6 +30,8 @@ import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
 
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
@@ -49,7 +55,31 @@ public class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private LinearLayout page, previewPanel, nonPreviewControls;
     private TextView status, cameraInfo, recordingClock;
-    private Button previewToggle, shutter, videoButton;
+    private Button previewToggle, shutter, videoButton, timerButton;
+    private ScrollView homeScroll;
+    private boolean activityVisible = false, cameraBusy = false, previewWanted = false;
+    private boolean idleKeepaliveEnabled = true;
+    private static final long HEARTBEAT_INTERVAL_MS = 20000L;
+    private int consecutiveFailures = 0;
+    private final Runnable heartbeat = new Runnable() {
+        @Override public void run() {
+            if (!activityVisible || isFinishing() || isDestroyed()) return;
+            if (shouldHeartbeat()) {
+                cameraQueue.execute(() -> {
+                    if (!shouldHeartbeat()) return;
+                    try {
+                        PreviewActivator.ping();
+                        consecutiveFailures = 0;
+                        runOnUiThread(() -> showConnection(true));
+                    } catch (Exception ex) {
+                        consecutiveFailures++;
+                        runOnUiThread(() -> showConnection(false));
+                    }
+                });
+            }
+            ui.postDelayed(this, HEARTBEAT_INTERVAL_MS);
+        }
+    };
     private PlayerView previewView;
     private ExoPlayer player;
     private int generation = 0;
@@ -67,7 +97,29 @@ public class MainActivity extends Activity {
         }
     };
 
-    @Override public void onCreate(Bundle state) { super.onCreate(state); buildHome(); }
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        idleKeepaliveEnabled = getPreferences(MODE_PRIVATE).getBoolean("idle_keepalive", true);
+        buildHome();
+    }
+    private boolean shouldHeartbeat() {
+        return activityVisible && idleKeepaliveEnabled && !cameraBusy && !recording
+            && !starting && player == null && !previewWanted;
+    }
+    private void showConnection(boolean connected) {
+        if (cameraInfo == null) return;
+        cameraInfo.setText(connected ? "● CAMERA CONNECTED  •  192.168.42.1"
+            : "○ CAMERA DISCONNECTED  •  Check YI Wi-Fi");
+        cameraInfo.setTextColor(connected ? 0xff65e7b3 : SUBTLE);
+    }
+    private void enableInsets(View content, int baseBottomDp) {
+        ViewCompat.setOnApplyWindowInsetsListener(content, (view, insets) -> {
+            int bottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom;
+            view.setPadding(view.getPaddingLeft(), view.getPaddingTop(), view.getPaddingRight(), dp(baseBottomDp) + bottom);
+            return insets;
+        });
+        ViewCompat.requestApplyInsets(content);
+    }
     private int dp(int x) { return (int)(x * getResources().getDisplayMetrics().density + .5f); }
     private TextView text(String text, int sp, int color) {
         TextView t = new TextView(this); t.setText(text); t.setTextSize(sp); t.setTextColor(color);
@@ -82,9 +134,9 @@ public class MainActivity extends Activity {
     }
     private void status(String message) { if (status != null) status.setText(message); }
     private void buildHome() {
-        ScrollView scroll = new ScrollView(this); scroll.setFillViewport(true);
+        ScrollView scroll = new ScrollView(this); homeScroll = scroll; scroll.setFillViewport(true);
         page = column(); page.setPadding(dp(14), dp(10), dp(14), dp(14)); page.setBackgroundColor(BG);
-        scroll.addView(page); setContentView(scroll);
+        scroll.addView(page); setContentView(scroll); enableInsets(page, 20);
         TextView brand = text("◉  YI 360 REMOTE", 23, WHITE);
         brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD); page.addView(brand);
         cameraInfo = text("●  Checking camera connection...", 13, SUBTLE); page.addView(cameraInfo);
@@ -103,7 +155,7 @@ public class MainActivity extends Activity {
         LinearLayout previewActions = new LinearLayout(this); previewActions.setOrientation(LinearLayout.HORIZONTAL);
         previewPanel.addView(previewActions);
         previewToggle = button("Preview ON"); previewActions.addView(previewToggle, new LinearLayout.LayoutParams(0, dp(54), 1));
-        previewToggle.setOnClickListener(v -> { if (starting || player != null) stopPreview(); else startPreview(); });
+        previewToggle.setOnClickListener(v -> { if (previewWanted || starting || player != null) stopPreview(); else startPreview(); });
         Button fullButton = button("⛶ Fullscreen"); previewActions.addView(fullButton, new LinearLayout.LayoutParams(0, dp(54), 1));
         fullButton.setOnClickListener(v -> toggleFullscreen());
         Button resetButton = button("↺ Reset"); previewActions.addView(resetButton, new LinearLayout.LayoutParams(0, dp(54), 1));
@@ -125,31 +177,44 @@ public class MainActivity extends Activity {
             videoMode = false; updateCaptureButton();
         });
         switchVideoMode.setOnClickListener(v -> { videoMode = true; updateCaptureButton(); });
-        shutter = button("●  TAKE PHOTO"); nonPreviewControls.addView(shutter, new LinearLayout.LayoutParams(-1, dp(75)));
+        LinearLayout captureRow = new LinearLayout(this);
+        captureRow.setOrientation(LinearLayout.HORIZONTAL);
+        nonPreviewControls.addView(captureRow);
+        shutter = button("●  TAKE PHOTO"); captureRow.addView(shutter, new LinearLayout.LayoutParams(0, dp(76), 1));
         shutter.setTextSize(19); shutter.setOnClickListener(v -> capture());
         videoButton = shutter;
-        TextView timerLabel = text("Photo countdown", 13, SUBTLE); nonPreviewControls.addView(timerLabel);
-        Spinner timer = new Spinner(this); String[] choices = {"Off", "5 seconds", "10 seconds", "30 seconds"};
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, choices);
-        timer.setAdapter(adapter); nonPreviewControls.addView(timer);
-        timer.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
-            public void onNothingSelected(android.widget.AdapterView<?> parent) {}
-            public void onItemSelected(android.widget.AdapterView<?> parent, View view, int position, long id) {
-                photoDelaySeconds = new int[]{0,5,10,30}[position];
-            }
+        timerButton = button("⏱ Off"); timerButton.setTextSize(13);
+        captureRow.addView(timerButton, new LinearLayout.LayoutParams(dp(98), dp(76)));
+        timerButton.setOnClickListener(v -> {
+            PopupMenu menu = new PopupMenu(this, timerButton);
+            menu.getMenu().add(0, 0, 0, "Timer off");
+            menu.getMenu().add(0, 5, 1, "5 seconds");
+            menu.getMenu().add(0, 10, 2, "10 seconds");
+            menu.getMenu().add(0, 30, 3, "30 seconds");
+            menu.setOnMenuItemClickListener(item -> {
+                photoDelaySeconds = item.getItemId();
+                timerButton.setText(photoDelaySeconds == 0 ? "⏱ Off" : "⏱ " + photoDelaySeconds + "s");
+                return true;
+            });
+            menu.show();
         });
         LinearLayout nav = new LinearLayout(this); nonPreviewControls.addView(nav);
-        Button camera = button("📷 Camera"); nav.addView(camera, new LinearLayout.LayoutParams(0, dp(57), 1));
-        Button gallery = button("▦ Gallery"); nav.addView(gallery, new LinearLayout.LayoutParams(0, dp(57), 1));
-        Button settings = button("⚙ Settings"); nav.addView(settings, new LinearLayout.LayoutParams(0, dp(57), 1));
-        camera.setOnClickListener(v -> status("Camera mode ready"));
+        Button camera = button("📷 Camera"); nav.addView(camera, new LinearLayout.LayoutParams(0, dp(72), 1));
+        Button gallery = button("▦ Gallery"); nav.addView(gallery, new LinearLayout.LayoutParams(0, dp(72), 1));
+        Button settings = button("⚙ Settings"); nav.addView(settings, new LinearLayout.LayoutParams(0, dp(72), 1));
+        camera.setTextSize(15); gallery.setTextSize(15); settings.setTextSize(15);
+        camera.setOnClickListener(v -> {
+            if (!recording) { videoMode = false; updateCaptureButton(); }
+            homeScroll.smoothScrollTo(0, 0); status("Camera controls ready");
+        });
         gallery.setOnClickListener(v -> { stopPreview(); startActivity(new Intent(this, GalleryActivity.class)); });
         settings.setOnClickListener(v -> { stopPreview(); showSettings(); });
-        updateCaptureButton(); checkCameraConnection();
+        updateCaptureButton(); showConnection(false);
     }
     private void updateCaptureButton() {
         if (shutter == null) return;
         shutter.setText(videoMode ? (recording ? "■  STOP RECORDING" : "●  START VIDEO") : "●  TAKE PHOTO");
+        if (timerButton != null) timerButton.setVisibility(videoMode ? View.GONE : View.VISIBLE);
         shutter.setBackgroundTintList(android.content.res.ColorStateList.valueOf(videoMode ? 0xff9a3040 : 0xff087b91));
     }
     private void capture() {
@@ -173,6 +238,9 @@ public class MainActivity extends Activity {
     }
     private void sendCommand(int command) {
         boolean wasActive = stopLocalPreview();
+        if (command != 769) previewWanted = false;
+        final boolean resumeAfterPhoto = command == 769 && wasActive && previewWanted;
+        cameraBusy = true;
         status(wasActive ? "Releasing preview before capture..." : "Sending camera command...");
         shutter.setEnabled(false);
         cameraQueue.execute(() -> {
@@ -186,16 +254,24 @@ public class MainActivity extends Activity {
                         else { ui.removeCallbacks(timerUpdate); recordingClock.setText(""); }
                     }
                     updateCaptureButton(); status(command == 769 ? "Photo captured" : (recording ? "Recording started" : "Recording stopped"));
+                    if (resumeAfterPhoto && activityVisible && previewWanted && !isFinishing()) {
+                        status("Photo saved; resuming panorama preview...");
+                        ui.postDelayed(() -> {
+                            if (activityVisible && previewWanted && !recording && !starting && player == null) startPreview();
+                        }, 800);
+                    }
                 });
             } catch (Exception ex) {
-                runOnUiThread(() -> status("Camera error: " + ex.getMessage()));
-            } finally { runOnUiThread(() -> shutter.setEnabled(true)); }
+                runOnUiThread(() -> { previewWanted = false; status("Camera error: " + ex.getMessage()); });
+            } finally { runOnUiThread(() -> { cameraBusy = false; shutter.setEnabled(true); }); }
         });
     }
     private void startPreview() {
         if (starting || player != null) return;
         if (recording) { status("Stop recording before starting preview"); return; }
+        previewWanted = true;
         starting = true; final int id = ++generation;
+        showConnection(true);
         previewToggle.setText("Preview OFF"); status("Activating camera live viewfinder...");
         cameraQueue.execute(() -> {
             try {
@@ -238,6 +314,7 @@ public class MainActivity extends Activity {
         return active;
     }
     private void stopPreview() {
+        previewWanted = false;
         if (!stopLocalPreview()) return;
         status("Releasing camera viewfinder...");
         cameraQueue.execute(() -> {
@@ -269,14 +346,14 @@ public class MainActivity extends Activity {
         }
     }
     private void checkCameraConnection() {
-        background.execute(() -> {
-            boolean connected = false;
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("192.168.42.1", 7878), 1800); connected = true;
-            } catch (Exception ignored) {}
+        if (!shouldHeartbeat()) return;
+        cameraQueue.execute(() -> {
+            if (!shouldHeartbeat()) return;
+            boolean connected;
+            try { PreviewActivator.ping(); connected = true; }
+            catch (Exception ignored) { connected = false; }
             final boolean online = connected;
-            runOnUiThread(() -> cameraInfo.setText(online
-                ? "● CAMERA CONNECTED  •  192.168.42.1" : "○ CAMERA DISCONNECTED  •  Connect to YI Wi-Fi"));
+            runOnUiThread(() -> showConnection(online));
         });
     }
     private void showSettings() {
@@ -297,6 +374,18 @@ public class MainActivity extends Activity {
         settings.addView(updateStatus);
         Button updates = button("Check for app updates"); settings.addView(updates);
         updates.setOnClickListener(v -> AppUpdater.checkForUpdate(this, updateStatus));
+        CheckBox keepAlive = new CheckBox(this);
+        keepAlive.setText("Keep camera Wi-Fi awake while idle (experimental)");
+        keepAlive.setTextColor(WHITE);
+        keepAlive.setChecked(idleKeepaliveEnabled);
+        settings.addView(keepAlive);
+        TextView heartbeatNote = text("Uses an authenticated heartbeat about every 20 seconds while the app is open and the camera is idle. Paused during preview, capture and recording. Disable if the camera stays in App Connected mode.", 13, SUBTLE);
+        settings.addView(heartbeatNote);
+        keepAlive.setOnCheckedChangeListener((b, enabled) -> {
+            idleKeepaliveEnabled = enabled;
+            getPreferences(MODE_PRIVATE).edit().putBoolean("idle_keepalive", enabled).apply();
+            if (enabled) checkCameraConnection();
+        });
         Button close = button("Back to camera"); settings.addView(close);
         AlertDialog dialog = new AlertDialog.Builder(this).setView(settings).create();
         close.setOnClickListener(v -> { dialog.dismiss(); checkCameraConnection(); });
@@ -306,12 +395,24 @@ public class MainActivity extends Activity {
         if (fullScreen) { toggleFullscreen(); return; }
         super.onBackPressed();
     }
+    @Override protected void onResume() {
+        super.onResume();
+        activityVisible = true;
+        ui.removeCallbacks(heartbeat);
+        ui.post(heartbeat);
+        checkCameraConnection();
+    }
+    @Override protected void onPause() {
+        activityVisible = false;
+        ui.removeCallbacks(heartbeat);
+        super.onPause();
+    }
     @Override protected void onStop() {
         ++countdownGeneration;
         if (shutter != null) shutter.setEnabled(true);
         stopPreview(); super.onStop();
     }
     @Override protected void onDestroy() {
-        ui.removeCallbacks(timerUpdate); stopPreview(); cameraQueue.shutdown(); background.shutdownNow(); super.onDestroy();
+        ui.removeCallbacks(timerUpdate); ui.removeCallbacks(heartbeat); stopPreview(); cameraQueue.shutdown(); background.shutdownNow(); super.onDestroy();
     }
 }

@@ -1,6 +1,9 @@
 package com.yi360.remote;
 
 import android.app.Activity;
+import android.content.res.ColorStateList;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.graphics.Bitmap;
@@ -72,18 +75,23 @@ public class GalleryActivity extends Activity {
         root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(12), dp(10), dp(12), dp(12)); root.setBackgroundColor(BG);
         scroll.addView(root); setContentView(scroll);
+        ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
+            int safe = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom;
+            root.setPadding(dp(12), dp(10), dp(12), dp(18) + safe);
+            return insets;
+        }); ViewCompat.requestApplyInsets(root);
         root.addView(label("YI 360 • Camera Gallery", 23));
         Button back = button("← Back to camera"); root.addView(back); back.setOnClickListener(v -> finish());
         info = label("Finding camera media folders...", 13); root.addView(info);
         LinearLayout tabs = new LinearLayout(this); root.addView(tabs);
-        Button photos = button("Photos"); tabs.addView(photos, new LinearLayout.LayoutParams(0, dp(52), 1));
-        Button videos = button("Videos"); tabs.addView(videos, new LinearLayout.LayoutParams(0, dp(52), 1));
+        Button photos = button("Photos"); tabs.addView(photos, new LinearLayout.LayoutParams(0, dp(62), 1));
+        Button videos = button("Videos"); tabs.addView(videos, new LinearLayout.LayoutParams(0, dp(62), 1));
         photos.setOnClickListener(v -> { videoTab = false; render(); });
         videos.setOnClickListener(v -> { videoTab = true; render(); });
         LinearLayout actions = new LinearLayout(this); root.addView(actions);
-        Button selectAll = button("Select all"); actions.addView(selectAll, new LinearLayout.LayoutParams(0, dp(54), 1));
-        Button clear = button("Clear"); actions.addView(clear, new LinearLayout.LayoutParams(0, dp(54), 1));
-        Button download = button("↓ Download selected"); actions.addView(download, new LinearLayout.LayoutParams(0, dp(54), 2));
+        Button selectAll = button("Select all"); actions.addView(selectAll, new LinearLayout.LayoutParams(0, dp(62), 1));
+        Button clear = button("Clear"); actions.addView(clear, new LinearLayout.LayoutParams(0, dp(62), 1));
+        Button download = button("↓ Download selected"); actions.addView(download, new LinearLayout.LayoutParams(0, dp(62), 2));
         selectAll.setOnClickListener(v -> { selected.addAll(visible()); selecting = true; render(); });
         clear.setOnClickListener(v -> { selected.clear(); selecting = false; render(); });
         download.setOnClickListener(v -> downloadSelected());

@@ -1,6 +1,9 @@
 package com.yi360.remote;
 
 import android.app.Activity;
+import android.content.res.ColorStateList;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -38,18 +41,27 @@ public class PanoramaPhotoActivity extends Activity {
         if (cameraUrl == null) { finish(); return; }
         LinearLayout column = new LinearLayout(this); column.setOrientation(LinearLayout.VERTICAL);
         column.setBackgroundColor(0xff101820); setContentView(column);
+        ViewCompat.setOnApplyWindowInsetsListener(column, (v, insets) -> {
+            int safe = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom;
+            column.setPadding(12, 8, 12, safe + 20);
+            return insets;
+        }); ViewCompat.requestApplyInsets(column);
         status = new TextView(this); status.setTextColor(Color.WHITE); status.setTextSize(14);
         status.setPadding(12, 12, 12, 12); status.setText("Loading 360 photo..."); column.addView(status);
         viewer = new PanoView(); column.addView(viewer, new LinearLayout.LayoutParams(-1, 0, 1));
-        Button reset = new Button(this); reset.setText("Reset view"); column.addView(reset); reset.setOnClickListener(v -> viewer.reset());
-        Button download = new Button(this); download.setText("Save original photo to DCIM/Yi360"); column.addView(download);
+        LinearLayout actions = new LinearLayout(this); actions.setOrientation(LinearLayout.HORIZONTAL);
+        column.addView(actions);
+        Button reset = styled("↺ Reset", 0xff2e4559);
+        actions.addView(reset, new LinearLayout.LayoutParams(0, dp(60), 1)); reset.setOnClickListener(v -> viewer.reset());
+        Button download = styled("↓ Save to Gallery", 0xff087b91);
+        actions.addView(download, new LinearLayout.LayoutParams(0, dp(60), 1));
         download.setOnClickListener(v -> worker.execute(() -> {
             try {
                 boolean saved = MediaTransfer.save(this, cameraUrl, null);
                 runOnUiThread(() -> Toast.makeText(this, saved ? "Photo saved in DCIM/Yi360" : "Photo already downloaded", Toast.LENGTH_LONG).show());
             } catch (Exception ex) { runOnUiThread(() -> Toast.makeText(this, "Save error: " + ex.getMessage(), Toast.LENGTH_LONG).show()); }
         }));
-        Button back = new Button(this); back.setText("Back to gallery"); column.addView(back); back.setOnClickListener(v -> finish());
+        Button back = styled("← Back to gallery", 0xff2e4559); column.addView(back, new LinearLayout.LayoutParams(-1, dp(60))); back.setOnClickListener(v -> finish());
         worker.execute(() -> {
             try {
                 MediaTransfer.validate(cameraUrl);
@@ -60,6 +72,12 @@ public class PanoramaPhotoActivity extends Activity {
                 });
             } catch (Exception ex) { runOnUiThread(() -> status.setText("Could not load panorama: " + ex.getMessage())); }
         });
+    }
+    private int dp(int v) { return (int)(v * getResources().getDisplayMetrics().density + 0.5f); }
+    private Button styled(String label, int color) {
+        Button b = new Button(this); b.setAllCaps(false); b.setText(label); b.setTextSize(15);
+        b.setTextColor(Color.WHITE); b.setMinHeight(52);
+        b.setBackgroundTintList(ColorStateList.valueOf(color)); return b;
     }
     private Bitmap fetchBitmap(String url) throws Exception {
         HttpURLConnection conn = (HttpURLConnection)new URL(url).openConnection();

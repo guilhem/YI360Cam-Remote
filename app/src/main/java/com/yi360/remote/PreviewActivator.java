@@ -49,6 +49,23 @@ public final class PreviewActivator {
         }
     }
 
+    /** Read-only authenticated idle heartbeat. Does not start the viewfinder.
+     * This behavior is experimental on YI 360 VR V10 firmware.
+     */
+    public static void ping() throws Exception {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(HOST, 7878), 2500);
+            socket.setSoTimeout(3500);
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+            int token = authenticate(input, output);
+            // Finish session to avoid leaving 'App Connected' displayed.
+            // Some firmware closes the socket immediately after logout;
+            // successful authentication alone is the heartbeat signal.
+            try { issue(input, output, token, 258); } catch (Exception ignored) { }
+        }
+    }
+
     /** Camera-side cleanup: 260 stops the viewfinder; 258 releases the control session. */
     public static void stop() throws Exception {
         try (Socket socket = new Socket()) {
