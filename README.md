@@ -20,7 +20,7 @@ YI 360 Remote connects to your camera over Wi-Fi so you can take pictures, recor
 
 **[Download the latest Android APK](https://github.com/nickdeezy1/YI360Cam-Remote/releases/latest/download/Yi360Remote.apk)**
 
-[![Total APK downloads](https://img.shields.io/github/downloads/nickdeezy1/YI360Cam-Remote/total?label=Total%20downloads&color=blue)](https://github.com/nickdeezy1/YI360Cam-Remote/releases)
+[![Latest APK downloads](https://img.shields.io/github/downloads/nickdeezy1/YI360Cam-Remote/latest/Yi360Remote.apk?label=Latest%20version%20downloads&color=blue)](https://github.com/nickdeezy1/YI360Cam-Remote/releases/latest)
 
 1. Download the APK from the GitHub release linked above.
 2. Allow installation from this source if Android requests permission.
