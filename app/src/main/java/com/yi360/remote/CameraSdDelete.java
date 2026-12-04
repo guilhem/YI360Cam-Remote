@@ -55,6 +55,7 @@ public final class CameraSdDelete {
                     CameraDebugLog.add(context, "Device 11: " + CameraDebugLog.safeJson(device)); }
                 catch (Exception ex) { CameraDebugLog.add(context, "Device 11 unavailable: " + ex.getClass().getSimpleName()); }
                 String root = cameraSdRoot(pwd, device);
+                CameraDebugLog.add(context, "v0.9.6 path resolver: " + (root == null ? "no safe media root" : root));
                 if (root == null) {
                     // Read-only diagnostics. Never assume /tmp/SD0 or /tmp/fuse_d.
                     String ls;
@@ -63,62 +64,88 @@ public final class CameraSdDelete {
                     catch (Exception ex) { ls = "unavailable: " + ex.getMessage();
                         CameraDebugLog.add(context, "LS 1282 failed: " + ex.getClass().getSimpleName()); }
                     CameraDebugLog.add(context, "Delete stopped: no verified SD root");
-                    throw new IOException("Cannot identify SD mount safely. "
+                    throw new IOException("v0.9.6: No valid camera-reported SD path. "
                         + "PWD(1284)=" + pwd.toString() + "\n"
                         + "Device(11)=" + (device == null ? "unavailable" : device.toString()) + "\n"
                         + "LS(1282)=" + ls);
                 }
 
-                // Confirm the target is in the camera's own directory listing.
-                // 1283 = change directory, 1282 = list; no delete is issued until confirmed.
-                JSONObject cd = command(in, out, token, 1283, root + "/" + folder);
-                CameraDebugLog.add(context, "CD 1283: " + CameraDebugLog.safeJson(cd));
-                requireSuccess(cd, "open camera media folder (1283)");
-                JSONObject listing = command(in, out, token, 1282, null);
-                CameraDebugLog.add(context, "Folder listing 1282: " + CameraDebugLog.safeJson(listing));
-                requireSuccess(listing, "list camera media folder (1282)");
-                if (!containsFile(listing, name))
-                    throw new IOException("Camera did not confirm selected file " + name + " in " + folder);
-
-                // 1281 is the Ambarella delete-one-file command, not card format.
-                // Use the camera-confirmed absolute working directory and exact selected filename.
-                String cameraPath = root + "/" + folder + "/" + name;
+                // Locate the selected file within a camera-advertised SD mount.
+                // HTTP /DCIM does not establish which internal mount maps to that URL.
+                // Never delete unless LS identifies the exact selected filename.
+                String cameraPath = null;
+                String parent = root.substring(0, root.lastIndexOf('/'));
+                String[] roots = { root, parent };
+                StringBuilder diagnostics = new StringBuilder();
+                for (String candidateRoot : roots) {
+                    if (cameraPath != null) break;
+                    if (!candidateRoot.startsWith("/tmp/SD0/") &&
+                        !candidateRoot.equals("/tmp/SD0") &&
+                        !candidateRoot.startsWith("/mnt/")) continue;
+                    String directory = candidateRoot + "/" + folder;
+                    try {
+                        JSONObject cd = command(in, out, token, 1283, directory);
+                        CameraDebugLog.add(context, "CD " + directory + ": " + CameraDebugLog.safeJson(cd));
+                        if (cd.optInt("rval", -999) != 0) {
+                            diagnostics.append("CD ").append(directory).append(": ").append(cd.optInt("rval")).append("; ");
+                            continue;
+                        }
+                        // Reference Ambarella clients specify a type and pagination fields.
+                        for (String mediaType : new String[] {"photo", "video"}) {
+                            JSONObject req = new JSONObject();
+                            req.put("msg_id", 1282); req.put("token", token);
+                            req.put("type", mediaType); req.put("param", 100);
+                            req.put("start_uid", 0);
+                            JSONObject listing = commandObject(in, out, req);
+                            CameraDebugLog.add(context, "LS " + mediaType + " in " + directory + ": " + CameraDebugLog.safeJson(listing));
+                            if (listing.optInt("rval", -999) == 0 && containsFile(listing, name)) {
+                                cameraPath = directory + "/" + name;
+                                break;
+                            }
+                            diagnostics.append("LS ").append(mediaType).append(" ")
+                                .append(directory).append(": ").append(listing.optInt("rval", -999)).append("; ");
+                        }
+                    } catch (Exception ex) {
+                        diagnostics.append(directory).append(": ").append(ex.getMessage()).append("; ");
+                    }
+                }
+                if (cameraPath == null) {
+                    throw new IOException("v0.9.6: Camera SD file listing did not verify the selected file. " + diagnostics);
+                }
+                CameraDebugLog.add(context, "Verified selected file on SD: " + cameraPath);
                 JSONObject result = command(in, out, token, 1281, cameraPath);
                 CameraDebugLog.add(context, "Delete 1281 response: " + CameraDebugLog.safeJson(result));
                 requireSuccess(result, "delete " + name + " (1281)");
-                // Re-list the same folder to detect firmware returning OK without deleting.
-                JSONObject after = command(in, out, token, 1282, null);
-                requireSuccess(after, "verify deletion (1282)");
-                CameraDebugLog.add(context, "Verify 1282: " + CameraDebugLog.safeJson(after));
-                if (containsFile(after, name))
-                    throw new IOException("Camera acknowledged delete, but " + name + " is still listed on SD");
-                CameraDebugLog.add(context, "Confirmed deleted: " + name);
+                // Verify through the independent HTTP path used by the gallery.
+                // A successful protocol response alone does not establish deletion.
+                if (httpFileExists(address))
+                    throw new IOException("Camera acknowledged deletion, but gallery file still exists: " + name);
             } finally {
                 try { command(in, out, token, 258, null); } catch (Exception ignored) {}
             }
         }
     }
 
-    /** Use only a path reported by this camera, never a hard-coded mount prefix. */
+    /** SD location is taken from command 11, not guessed from PWD=/ . */
     private static String cameraSdRoot(JSONObject pwd, JSONObject device) {
-        String[] candidates = {
-            device == null ? "" : device.optString("media_folder", ""),
-            pwd.optString("param", ""),
-            pwd.optString("pwd", ""),
-            pwd.optString("cwd", "")
-        };
-        for (String candidate : candidates) {
-            String path = candidate.replaceAll("/+$", "");
-            if (!path.matches("/[-A-Za-z0-9_./]+") || path.contains("..") ||
-                !(path.startsWith("/tmp/") || path.startsWith("/mnt/"))) continue;
-            int dcim = path.indexOf("/DCIM");
-            if (dcim >= 0 && (dcim + 5 == path.length() || path.charAt(dcim + 5) == '/'))
-                return path.substring(0, dcim);
-            // If PWD itself is in a recognized media mount, accept only the
-            // camera-advertised root; directory and filename still require LS verification.
-            if (path.matches("/(?:tmp|mnt)/[^/]+")) return path;
-        }
-        return null;
+        if (device == null || device.optInt("rval", -1) != 0) return null;
+        String path = device.optString("media_folder", "").replaceAll("/+$", "");
+        // The V10 reports /tmp/SD0/AMBA. Reject any non-SD or ambiguous path.
+        if (!path.matches("/(?:tmp|mnt)/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*") ||
+            path.contains("..") || !path.startsWith("/tmp/SD0/")) return null;
+        return path;
+    }
+
+    private static boolean httpFileExists(String url) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        conn.setRequestMethod("HEAD"); conn.setUseCaches(false);
+        conn.setConnectTimeout(4000); conn.setReadTimeout(4000);
+        try {
+            int code = conn.getResponseCode();
+            if (code == 404 || code == 410) return false;
+            if (code == 200 || code == 206) return true;
+            throw new IOException("Could not verify deletion (HTTP " + code + ")");
+        } finally { conn.disconnect(); }
     }
 
     private static boolean containsFile(JSONObject listing, String name) {
@@ -140,6 +167,13 @@ public final class CameraSdDelete {
         if (response.optInt("rval", -999) != 0)
             throw new IOException("Camera rejected " + operation + ": " + response);
     }
+    private static JSONObject commandObject(InputStream input, OutputStream output, JSONObject req) throws Exception {
+        int id = req.getInt("msg_id");
+        output.write((req.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+        output.flush();
+        return readFor(input, id);
+    }
+
     private static JSONObject command(InputStream input, OutputStream output, int token, int id,
                                       String parameter) throws Exception {
         JSONObject req = new JSONObject();
