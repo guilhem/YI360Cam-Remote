@@ -57,12 +57,16 @@ public class MainActivity extends Activity {
     private final ExecutorService background = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private LinearLayout page, previewPanel, nonPreviewControls;
-    private TextView status, cameraInfo, recordingClock;
+    private TextView status, cameraInfo, recordingClock, batteryIndicator, storageIndicator;
     private Button previewToggle, shutter, videoButton, timerButton;
     private ScrollView homeScroll;
-    private boolean activityVisible = false, cameraBusy = false, previewWanted = false;
-    // Silent HTTP keepalive is automatic while the camera is idle. No user toggle.
+    private volatile boolean activityVisible = false, cameraBusy = false, previewWanted = false;
+    // Automatic persistent idle TCP keepalive with the proven authenticated fallback.
     private volatile boolean keepaliveInProgress = false;
+    private PreviewActivator.IdleSession idleSession;
+    private int persistentFailures = 0;
+    private long lastStatusRead = 0;
+    private boolean lastConnected = false;
     private volatile boolean pendingPreviewStart = false;
     private static final long HEARTBEAT_INTERVAL_MS = 20000L;
     private int consecutiveFailures = 0;
@@ -71,30 +75,64 @@ public class MainActivity extends Activity {
     private final Runnable heartbeat = new Runnable() {
         @Override public void run() {
             if (!activityVisible || isFinishing() || isDestroyed()) return;
-            if (shouldHeartbeat()) {
-                cameraQueue.execute(() -> {
-                    if (!shouldHeartbeat()) return;
-                    keepaliveInProgress = true;
+            if (shouldHeartbeat()) cameraQueue.execute(() -> {
+                if (!shouldHeartbeat()) { closeIdleSession(); return; }
+                keepaliveInProgress = true;
+                boolean online = false;
+                try {
+                    if (persistentFailures < 2) {
+                        if (idleSession == null) idleSession = new PreviewActivator.IdleSession();
+                        idleSession.heartbeat();
+                        online = true;
+                    } else {
+                        // Known working fallback: may beep as session authenticates.
+                        PreviewActivator.ping();
+                        online = true;
+                    }
+                    consecutiveFailures = 0;
+                } catch (Exception ex) {
+                    closeIdleSession();
+                    ++persistentFailures;
+                    // One fallback attempt rather than leaving the camera offline.
+                    try { PreviewActivator.ping(); online = true; consecutiveFailures = 0; }
+                    catch (Exception ignored) { consecutiveFailures++; }
+                } finally { keepaliveInProgress = false; }
+                final boolean connected = online;
+                runOnUiThread(() -> showConnection(connected));
+                // Status is queried separately; never compete with the live session.
+                // Don't poll if it would interrupt control or recording.
+                if (online && shouldHeartbeat() &&
+                        System.currentTimeMillis() - lastStatusRead > 180000L) {
+                    closeIdleSession();
+                    lastStatusRead = System.currentTimeMillis();
                     try {
-                        // Does not open an authenticated 7878 session (which caused beeps).
-                        // Success proves the camera's HTTP server is responding; on-device
-                        // testing determines whether it resets the Wi-Fi idle timer.
-                        PreviewActivator.httpPing();
-                        consecutiveFailures = 0;
-                        runOnUiThread(() -> showConnection(true));
-                    } catch (Exception ex) {
-                        consecutiveFailures++;
-                        runOnUiThread(() -> showConnection(false));
-                    } finally { keepaliveInProgress = false; }
-                });
-            }
+                        PreviewActivator.DeviceStatus values = PreviewActivator.readDeviceStatus();
+                        runOnUiThread(() -> showDeviceStatus(values));
+                    } catch (Exception ignored) {
+                        runOnUiThread(() -> showDeviceStatus(null));
+                    }
+                }
+            });
             ui.postDelayed(this, HEARTBEAT_INTERVAL_MS);
         }
     };
+    /** Only call from serialized cameraQueue. */
+    private void closeIdleSession() {
+        if (idleSession != null) {
+            idleSession.close(); idleSession = null;
+        }
+    }
+    private void showDeviceStatus(PreviewActivator.DeviceStatus data) {
+        if (batteryIndicator != null) batteryIndicator.setText("▣ " +
+            (data != null && data.batteryPercent != null ? data.batteryPercent + "%" : "--"));
+        if (storageIndicator != null) storageIndicator.setText("▤ SD " +
+            (data != null && data.sdUsedPercent != null ? data.sdUsedPercent + "% used" : "--"));
+    }
     private PlayerView previewView;
     private ExoPlayer player;
     private int generation = 0;
-    private boolean starting = false, recording = false, fullScreen = false, videoMode = false;
+    private volatile boolean starting = false, recording = false;
+    private boolean fullScreen = false, videoMode = false;
     private int photoDelaySeconds = 0;
     private int countdownGeneration = 0;
     private long recordingStartedAt = 0;
@@ -118,6 +156,7 @@ public class MainActivity extends Activity {
     }
     private void showConnection(boolean connected) {
         if (cameraInfo == null) return;
+        lastConnected = connected;
         cameraInfo.setText(connected ? "● CAMERA CONNECTED  •  192.168.42.1"
             : "○ CAMERA DISCONNECTED  •  Check YI Wi-Fi");
         cameraInfo.setTextColor(connected ? 0xff65e7b3 : SUBTLE);
@@ -149,6 +188,12 @@ public class MainActivity extends Activity {
         scroll.addView(page); setContentView(scroll); enableInsets(page, 20);
         TextView brand = text("◉  YI 360 REMOTE", 23, WHITE);
         brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD); page.addView(brand);
+        LinearLayout deviceRow = new LinearLayout(this); deviceRow.setOrientation(LinearLayout.HORIZONTAL);
+        page.addView(deviceRow);
+        batteryIndicator = text("▣ --", 15, ACCENT);
+        storageIndicator = text("▤ SD --", 15, ACCENT);
+        deviceRow.addView(batteryIndicator, new LinearLayout.LayoutParams(0, dp(40), 1));
+        deviceRow.addView(storageIndicator, new LinearLayout.LayoutParams(0, dp(40), 1));
         cameraInfo = text("●  Checking camera connection...", 13, SUBTLE); page.addView(cameraInfo);
         status = text("Ready to connect to the camera", 13, SUBTLE); page.addView(status);
 
@@ -252,6 +297,7 @@ public class MainActivity extends Activity {
         shutter.setEnabled(false);
         cameraQueue.execute(() -> {
             try {
+                closeIdleSession();
                 if (wasActive) PreviewActivator.stop();
                 PreviewActivator.command(command);
                 runOnUiThread(() -> {
@@ -283,6 +329,7 @@ public class MainActivity extends Activity {
         rtspRetries = 0;
         cameraQueue.execute(() -> {
             try {
+                closeIdleSession();
                 String uri = PreviewActivator.enable();
                 runOnUiThread(() -> {
                     if (id != generation || !previewWanted || isFinishing() || isDestroyed()) return;
@@ -347,7 +394,7 @@ public class MainActivity extends Activity {
         if (!stopLocalPreview()) return;
         status("Releasing camera viewfinder...");
         cameraQueue.execute(() -> {
-            try { PreviewActivator.stop(); runOnUiThread(() -> status("Preview OFF; camera released")); }
+            try { closeIdleSession(); PreviewActivator.stop(); runOnUiThread(() -> status("Preview OFF; camera released")); }
             catch (Exception ex) { runOnUiThread(() -> status("Viewfinder shutdown error: " + ex.getMessage())); }
         });
     }
@@ -400,7 +447,7 @@ public class MainActivity extends Activity {
             cameraDetails.setText("Reading camera information..."); refresh.setEnabled(false);
             cameraQueue.execute(() -> {
                 String details;
-                try { details = PreviewActivator.readCameraInfo(); }
+                try { closeIdleSession(); details = PreviewActivator.readCameraInfo(); }
                 catch (Exception ex) { details = "Unable to read camera information: " + ex.getMessage(); }
                 final String result = details;
                 runOnUiThread(() -> { cameraDetails.setText(result); refresh.setEnabled(true); });
@@ -440,6 +487,7 @@ public class MainActivity extends Activity {
     @Override protected void onPause() {
         activityVisible = false;
         ui.removeCallbacks(heartbeat);
+        cameraQueue.execute(this::closeIdleSession);
         super.onPause();
     }
     @Override protected void onStop() {
@@ -448,6 +496,7 @@ public class MainActivity extends Activity {
         stopPreview(); super.onStop();
     }
     @Override protected void onDestroy() {
-        ui.removeCallbacks(timerUpdate); ui.removeCallbacks(heartbeat); stopPreview(); cameraQueue.shutdown(); background.shutdownNow(); super.onDestroy();
+        ui.removeCallbacks(timerUpdate); ui.removeCallbacks(heartbeat); stopPreview();
+        cameraQueue.execute(this::closeIdleSession); cameraQueue.shutdown(); background.shutdownNow(); super.onDestroy();
     }
 }

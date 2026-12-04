@@ -68,6 +68,93 @@ public final class PreviewActivator {
         }
     }
 
+    /** Single idle control connection; only the cameraQueue thread may use this. */
+    public static final class IdleSession implements AutoCloseable {
+        private final Socket socket;
+        private final InputStream input;
+        private final OutputStream output;
+        private final int token;
+        private boolean closed;
+        public IdleSession() throws Exception {
+            socket = new Socket();
+            try {
+                socket.connect(new InetSocketAddress(HOST, 7878), 2500);
+                socket.setSoTimeout(3000);
+                input = socket.getInputStream();
+                output = socket.getOutputStream();
+                token = authenticate(input, output);
+            } catch (Exception ex) {
+                try { socket.close(); } catch (Exception ignored) {}
+                throw ex;
+            }
+        }
+        /** Read-only command; repeated session authentication is avoided. */
+        public void heartbeat() throws Exception {
+            if (closed) throw new IOException("Idle session closed");
+            JSONObject response = issue(input, output, token, 13);
+            if (response.optInt("rval", -1) != 0)
+                throw new IOException("Battery heartbeat unsupported: " + response.optInt("rval", -1));
+        }
+        @Override public void close() {
+            if (closed) return;
+            closed = true;
+            try { issue(input, output, token, 258); } catch (Exception ignored) {}
+            try { socket.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    /** Structured status readings, without treating unsupported fields as real percentages. */
+    public static final class DeviceStatus {
+        public final Integer batteryPercent;
+        public final Integer sdUsedPercent;
+        public DeviceStatus(Integer batteryPercent, Integer sdUsedPercent) {
+            this.batteryPercent = batteryPercent; this.sdUsedPercent = sdUsedPercent;
+        }
+    }
+    private static Integer percentage(Object value) {
+        if (value == null || value == JSONObject.NULL) return null;
+        try {
+            int n = Integer.parseInt(String.valueOf(value));
+            return n >= 0 && n <= 100 ? n : null;
+        } catch (Exception ignored) { return null; }
+    }
+    private static Long count(Object value) {
+        if (value == null || value == JSONObject.NULL) return null;
+        try { long n = Long.parseLong(String.valueOf(value)); return n > 0 ? n : null; }
+        catch (Exception ignored) { return null; }
+    }
+    public static DeviceStatus readDeviceStatus() throws Exception {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(HOST, 7878), 3000);
+            socket.setSoTimeout(2500);
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+            int token = authenticate(input, output);
+            Integer battery = null, used = null;
+            Long total = null, free = null;
+            try {
+                JSONObject v = issue(input, output, token, 13);
+                if (v.optInt("rval", -1) == 0) {
+                    battery = percentage(v.opt("level"));
+                    if (battery == null) battery = percentage(v.opt("param"));
+                }
+            } catch (Exception ignored) {}
+            try {
+                JSONObject v = issueWithType(input, output, token, 5, "total");
+                if (v.optInt("rval", -1) == 0) total = count(v.opt("param"));
+            } catch (Exception ignored) {}
+            try {
+                JSONObject v = issueWithType(input, output, token, 5, "free");
+                if (v.optInt("rval", -1) == 0) free = count(v.opt("param"));
+            } catch (Exception ignored) {}
+            if (total != null && free != null && free <= total) {
+                used = (int)Math.max(0, Math.min(100, Math.round(100.0 * (total - free) / total)));
+            }
+            try { issue(input, output, token, 258); } catch (Exception ignored) {}
+            return new DeviceStatus(battery, used);
+        }
+    }
+
     /** Silent HTTP reachability heartbeat. Does not authenticate or change camera mode. */
     public static void httpPing() throws Exception {
         HttpURLConnection c = (HttpURLConnection)new URL("http://" + HOST + "/DCIM/").openConnection();
