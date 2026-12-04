@@ -113,7 +113,7 @@ public class GalleryActivity extends Activity {
         selectionRow.setGravity(Gravity.CENTER_VERTICAL); root.addView(selectionRow);
         progress = label("0 selected • DCIM/Yi360", 12);
         selectionRow.addView(progress, new LinearLayout.LayoutParams(0, dp(56), 1));
-        deleteButton = button("🗑 Delete");
+        deleteButton = button("SD Check");
         deleteButton.setTextSize(14); deleteButton.setBackgroundTintList(ColorStateList.valueOf(0xff963544));
         selectionRow.addView(deleteButton, new LinearLayout.LayoutParams(dp(110), dp(54)));
         deleteButton.setOnClickListener(v -> confirmDelete());
@@ -303,62 +303,41 @@ public class GalleryActivity extends Activity {
     }
     private void confirmDelete() {
         if (deleting || selected.isEmpty()) return;
-        List<String> files = new ArrayList<>(selected);
-        int photos = 0, videos = 0;
-        for (String file : files) if (MediaTransfer.isVideo(file)) videos++; else photos++;
-        String message = "Permanently delete " + files.size() + " selected file(s) from the CAMERA SD card?"
-            + "\n\n" + photos + " photo(s), " + videos + " video(s)"
-            + "\n\nThis cannot be undone. Files already downloaded to DCIM/Yi360 on your phone will NOT be deleted.";
-        new AlertDialog.Builder(this).setTitle("Delete from camera SD card?")
-            .setMessage(message)
+        // v0.9.8 explicitly makes deletion unavailable pending firmware validation.
+        // Diagnose one selection so one press never issues multiple control commands.
+        String file = selected.iterator().next();
+        new AlertDialog.Builder(this)
+            .setTitle("Check camera SD path")
+            .setMessage("Run a read-only file path diagnostic for " + MediaTransfer.name(file)
+                + "?\n\nNo photos or videos will be deleted in v0.9.8.")
             .setNegativeButton("Cancel", null)
-            .setPositiveButton("Delete permanently", (dialog,which) -> deleteConfirmed(files))
+            .setPositiveButton("Run check", (dialog, which) -> runSdDiagnostic(file))
             .show();
     }
-    private void deleteConfirmed(List<String> files) {
+    private void runSdDiagnostic(String file) {
         deleting = true; updateSelectionStatus();
+        progress.setText("Checking SD path for " + MediaTransfer.name(file) + "...");
         downloads.execute(() -> {
-            int completed = 0, failed = 0;
-            List<String> removed = new ArrayList<>(); String firstFailure = null;
-            for (String file : files) {
-                try {
-                    CameraSdDelete.delete(this, file);
-                    removed.add(file); completed++;
-                } catch (Exception ex) {
-                    failed++;
-                    CameraDebugLog.add(this, "SD delete failed for " + MediaTransfer.name(file) + ": " + ex.getClass().getSimpleName() + " - " + ex.getMessage());
-                    if (firstFailure == null) firstFailure = ex.getMessage();
-                    // Do not continue if this firmware cannot confirm a safe mount path.
-                    if (ex.getMessage() != null && (ex.getMessage().contains("Cannot identify SD mount safely") || ex.getMessage().contains("Camera did not confirm"))) break;
-                }
-                int done = completed + failed;
-                runOnUiThread(() -> { if (!destroyed) progress.setText("Deleting from camera SD: " + done + "/" + files.size()); });
-            }
-            final int successes = completed, failures = failed;
-            final String error = firstFailure;
+            String details;
+            try {
+                CameraSdDelete.diagnose(this, file);
+                details = "No delete command was sent. No diagnostic details returned.";
+            } catch (Exception ex) { details = ex.getMessage() == null ? ex.toString() : ex.getMessage(); }
+            final String result = details;
             runOnUiThread(() -> {
                 if (destroyed) return;
-                selected.removeAll(removed); all.removeAll(removed);
                 deleting = false; render();
-                progress.setText(successes + " deleted from SD • " + failures + " failed" +
-                    (error == null ? "" : " • " + error));
-                // Keep the actual result visible; a rescan happens separately.
-                if (error != null) {
-                    new AlertDialog.Builder(this)
-                        .setTitle("Camera deletion diagnostics")
-                        .setMessage("Deleted: " + successes + ", failed: " + failures
-                            + "\n\n" + error
-                            + "\n\nNo additional files will be deleted until the camera confirms a valid path.")
-                        .setPositiveButton("OK", null)
-                        .setNeutralButton("Copy details", (dialog, which) -> {
-                            android.content.ClipboardManager clipboard =
-                                (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("YI delete error", error));
-                            toast("Diagnostic copied");
-                        }).show();
-                } else toast(successes + " deleted from camera SD");
-                info.setText("Refreshing camera gallery...");
-                discover();
+                progress.setText("SD path check finished • Nothing deleted");
+                new AlertDialog.Builder(this)
+                    .setTitle("v0.9.8 SD path diagnostics")
+                    .setMessage(result)
+                    .setPositiveButton("OK", null)
+                    .setNeutralButton("Copy details", (dialog,which) -> {
+                        android.content.ClipboardManager clipboard =
+                            (android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("SD diagnostic", result));
+                        toast("Diagnostic copied");
+                    }).show();
             });
         });
     }
