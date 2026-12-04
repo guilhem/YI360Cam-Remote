@@ -53,6 +53,7 @@ import java.util.concurrent.Executors;
 
 /** Camera home, with every command serialized so viewfinder shutdown precedes capture. */
 public class MainActivity extends Activity {
+    private static final int EXPORT_DEBUG_LOG_REQUEST = 9041;
     private static final int BG = 0xff101820, PANEL = 0xff1b2938, ACCENT = 0xff4bd7e7;
     private static final int WHITE = Color.WHITE, SUBTLE = 0xffb7c5d5;
     private final ExecutorService cameraQueue = Executors.newSingleThreadExecutor();
@@ -493,6 +494,17 @@ public class MainActivity extends Activity {
             clipboard.setPrimaryClip(ClipData.newPlainText("YI password", "1234567890"));
             android.widget.Toast.makeText(this, "Password copied", android.widget.Toast.LENGTH_SHORT).show();
         });
+        settings.addView(text("DIAGNOSTICS (TEMPORARY)", 13, ACCENT));
+        settings.addView(text("If SD deletion fails, save the log and share it to diagnose the camera response. No camera password or authentication token is saved.", 12, SUBTLE));
+        Button exportLogs = button("↓ Download Logs");
+        settings.addView(exportLogs, new LinearLayout.LayoutParams(-1, dp(56)));
+        exportLogs.setOnClickListener(v -> {
+            Intent saveLog = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            saveLog.addCategory(Intent.CATEGORY_OPENABLE);
+            saveLog.setType("text/plain");
+            saveLog.putExtra(Intent.EXTRA_TITLE, "YI360-camera-debug.txt");
+            startActivityForResult(saveLog, EXPORT_DEBUG_LOG_REQUEST);
+        });
         settings.addView(text("APP", 13, ACCENT));
         settings.addView(text("Version: " + BuildConfig.VERSION_NAME + "\nDownloads: DCIM/Yi360", 14, SUBTLE));
         TextView updateStatus = text("Updates require internet access", 12, SUBTLE); settings.addView(updateStatus);
@@ -504,6 +516,19 @@ public class MainActivity extends Activity {
         dialog.show();
         // Refresh automatically once on opening; unknown commands are reported as unavailable.
         refresh.performClick();
+    }
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != EXPORT_DEBUG_LOG_REQUEST || result != RESULT_OK || data == null || data.getData() == null) return;
+        try (java.io.OutputStream out = getContentResolver().openOutputStream(data.getData())) {
+            if (out == null) throw new java.io.IOException("Cannot open selected destination");
+            String header = "YI 360 Remote camera diagnostic log\nVersion: " + BuildConfig.VERSION_NAME
+                + "\nGenerated: " + new java.util.Date() + "\n\n";
+            out.write((header + CameraDebugLog.read(this)).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            android.widget.Toast.makeText(this, "Camera logs saved", android.widget.Toast.LENGTH_LONG).show();
+        } catch (Exception ex) {
+            android.widget.Toast.makeText(this, "Couldn't save logs: " + ex.getMessage(), android.widget.Toast.LENGTH_LONG).show();
+        }
     }
     @Override public void onBackPressed() {
         if (fullScreen) { toggleFullscreen(); return; }

@@ -322,13 +322,14 @@ public class GalleryActivity extends Activity {
             List<String> removed = new ArrayList<>(); String firstFailure = null;
             for (String file : files) {
                 try {
-                    CameraSdDelete.delete(file);
+                    CameraSdDelete.delete(this, file);
                     removed.add(file); completed++;
                 } catch (Exception ex) {
                     failed++;
+                    CameraDebugLog.add(this, "SD delete failed for " + MediaTransfer.name(file) + ": " + ex.getClass().getSimpleName() + " - " + ex.getMessage());
                     if (firstFailure == null) firstFailure = ex.getMessage();
                     // Do not continue if this firmware cannot confirm a safe mount path.
-                    if (ex.getMessage() != null && ex.getMessage().contains("verified DCIM mount")) break;
+                    if (ex.getMessage() != null && (ex.getMessage().contains("Cannot identify SD mount safely") || ex.getMessage().contains("Camera did not confirm"))) break;
                 }
                 int done = completed + failed;
                 runOnUiThread(() -> { if (!destroyed) progress.setText("Deleting from camera SD: " + done + "/" + files.size()); });
@@ -342,8 +343,20 @@ public class GalleryActivity extends Activity {
                 progress.setText(successes + " deleted from SD • " + failures + " failed" +
                     (error == null ? "" : " • " + error));
                 // Keep the actual result visible; a rescan happens separately.
-                toast(successes + " deleted, " + failures + " failed" +
-                    (error == null ? "" : ": " + error));
+                if (error != null) {
+                    new AlertDialog.Builder(this)
+                        .setTitle("Camera deletion diagnostics")
+                        .setMessage("Deleted: " + successes + ", failed: " + failures
+                            + "\n\n" + error
+                            + "\n\nNo additional files will be deleted until the camera confirms a valid path.")
+                        .setPositiveButton("OK", null)
+                        .setNeutralButton("Copy details", (dialog, which) -> {
+                            android.content.ClipboardManager clipboard =
+                                (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("YI delete error", error));
+                            toast("Diagnostic copied");
+                        }).show();
+                } else toast(successes + " deleted from camera SD");
                 info.setText("Refreshing camera gallery...");
                 discover();
             });

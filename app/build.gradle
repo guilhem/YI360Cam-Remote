@@ -17,7 +17,7 @@ android {
         minSdk 26
         targetSdk 35
         versionCode = (System.getenv('GITHUB_RUN_NUMBER') ?: '3').toInteger()
-        versionName = '0.9.2.' + (System.getenv('GITHUB_RUN_NUMBER') ?: '3')
+        versionName = '0.9.4.' + (System.getenv('GITHUB_RUN_NUMBER') ?: '3')
     }
     buildTypes {
         release {

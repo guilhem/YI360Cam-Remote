@@ -21,7 +21,8 @@ public final class CameraSdDelete {
     private CameraSdDelete() {}
     private static final String HOST = "192.168.42.1";
 
-    public static void delete(String address) throws Exception {
+    public static void delete(android.content.Context context, String address) throws Exception {
+        CameraDebugLog.add(context, "SD delete requested: " + MediaTransfer.name(address));
         MediaTransfer.validate(address);
         URI uri = URI.create(address);
         String relative = uri.getRawPath().substring("/DCIM/".length());
@@ -45,23 +46,36 @@ public final class CameraSdDelete {
                 // 1284 is PWD, not command 11. The previous implementation checked
                 // an undocumented media_folder field from 11 and always stopped here.
                 JSONObject pwd = command(in, out, token, 1284, null);
-                requireSuccess(pwd, "read camera working directory (1284)");
-                String root = pwd.optString("param", pwd.optString("pwd", ""));
-                root = root.replaceAll("/+$", "");
-                // The root must come directly from the camera and look like a camera SD mount.
-                // Fail safely on an unfamiliar mount instead of assuming /tmp/fuse_d or /tmp/SD0.
-                if (!root.matches("/[-A-Za-z0-9_./]+") || root.contains("..") ||
-                        !(root.startsWith("/tmp/") || root.startsWith("/mnt/")))
-                    throw new IOException("Camera did not supply a usable SD working directory: " + pwd);
-                if (root.endsWith("/DCIM")) root = root.substring(0, root.length()-5);
-                if (root.matches(".*/DCIM/[^/]+"))
-                    root = root.substring(0, root.indexOf("/DCIM/"));
+                CameraDebugLog.add(context, "PWD 1284: " + CameraDebugLog.safeJson(pwd));
+                // Some Ambarella builds return PWD as an object/string while others
+                // provide a generic working directory unrelated to the SD card.
+                // Only a camera-reported, absolute path with a known DCIM directory is accepted.
+                JSONObject device = null;
+                try { device = command(in, out, token, 11, null);
+                    CameraDebugLog.add(context, "Device 11: " + CameraDebugLog.safeJson(device)); }
+                catch (Exception ex) { CameraDebugLog.add(context, "Device 11 unavailable: " + ex.getClass().getSimpleName()); }
+                String root = cameraSdRoot(pwd, device);
+                if (root == null) {
+                    // Read-only diagnostics. Never assume /tmp/SD0 or /tmp/fuse_d.
+                    String ls;
+                    try { ls = command(in, out, token, 1282, null).toString();
+                        CameraDebugLog.add(context, "LS 1282: " + CameraDebugLog.safeJson(new JSONObject(ls))); }
+                    catch (Exception ex) { ls = "unavailable: " + ex.getMessage();
+                        CameraDebugLog.add(context, "LS 1282 failed: " + ex.getClass().getSimpleName()); }
+                    CameraDebugLog.add(context, "Delete stopped: no verified SD root");
+                    throw new IOException("Cannot identify SD mount safely. "
+                        + "PWD(1284)=" + pwd.toString() + "\n"
+                        + "Device(11)=" + (device == null ? "unavailable" : device.toString()) + "\n"
+                        + "LS(1282)=" + ls);
+                }
 
                 // Confirm the target is in the camera's own directory listing.
                 // 1283 = change directory, 1282 = list; no delete is issued until confirmed.
                 JSONObject cd = command(in, out, token, 1283, root + "/" + folder);
+                CameraDebugLog.add(context, "CD 1283: " + CameraDebugLog.safeJson(cd));
                 requireSuccess(cd, "open camera media folder (1283)");
                 JSONObject listing = command(in, out, token, 1282, null);
+                CameraDebugLog.add(context, "Folder listing 1282: " + CameraDebugLog.safeJson(listing));
                 requireSuccess(listing, "list camera media folder (1282)");
                 if (!containsFile(listing, name))
                     throw new IOException("Camera did not confirm selected file " + name + " in " + folder);
@@ -70,16 +84,41 @@ public final class CameraSdDelete {
                 // Use the camera-confirmed absolute working directory and exact selected filename.
                 String cameraPath = root + "/" + folder + "/" + name;
                 JSONObject result = command(in, out, token, 1281, cameraPath);
+                CameraDebugLog.add(context, "Delete 1281 response: " + CameraDebugLog.safeJson(result));
                 requireSuccess(result, "delete " + name + " (1281)");
                 // Re-list the same folder to detect firmware returning OK without deleting.
                 JSONObject after = command(in, out, token, 1282, null);
                 requireSuccess(after, "verify deletion (1282)");
+                CameraDebugLog.add(context, "Verify 1282: " + CameraDebugLog.safeJson(after));
                 if (containsFile(after, name))
                     throw new IOException("Camera acknowledged delete, but " + name + " is still listed on SD");
+                CameraDebugLog.add(context, "Confirmed deleted: " + name);
             } finally {
                 try { command(in, out, token, 258, null); } catch (Exception ignored) {}
             }
         }
+    }
+
+    /** Use only a path reported by this camera, never a hard-coded mount prefix. */
+    private static String cameraSdRoot(JSONObject pwd, JSONObject device) {
+        String[] candidates = {
+            device == null ? "" : device.optString("media_folder", ""),
+            pwd.optString("param", ""),
+            pwd.optString("pwd", ""),
+            pwd.optString("cwd", "")
+        };
+        for (String candidate : candidates) {
+            String path = candidate.replaceAll("/+$", "");
+            if (!path.matches("/[-A-Za-z0-9_./]+") || path.contains("..") ||
+                !(path.startsWith("/tmp/") || path.startsWith("/mnt/"))) continue;
+            int dcim = path.indexOf("/DCIM");
+            if (dcim >= 0 && (dcim + 5 == path.length() || path.charAt(dcim + 5) == '/'))
+                return path.substring(0, dcim);
+            // If PWD itself is in a recognized media mount, accept only the
+            // camera-advertised root; directory and filename still require LS verification.
+            if (path.matches("/(?:tmp|mnt)/[^/]+")) return path;
+        }
+        return null;
     }
 
     private static boolean containsFile(JSONObject listing, String name) {
