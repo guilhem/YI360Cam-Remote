@@ -341,7 +341,10 @@ public class GalleryActivity extends Activity {
                 deleting = false; render();
                 progress.setText(successes + " deleted from SD • " + failures + " failed" +
                     (error == null ? "" : " • " + error));
-                info.setText("Refreshing camera media after deletion...");
+                // Keep the actual result visible; a rescan happens separately.
+                toast(successes + " deleted, " + failures + " failed" +
+                    (error == null ? "" : ": " + error));
+                info.setText("Refreshing camera gallery...");
                 discover();
             });
         });
