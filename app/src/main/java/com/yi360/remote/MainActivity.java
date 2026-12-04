@@ -17,6 +17,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.ViewGroup;
 import android.view.View;
 import android.widget.ArrayAdapter;
 import android.widget.PopupMenu;
@@ -66,12 +68,14 @@ public class MainActivity extends Activity {
     private PreviewActivator.IdleSession idleSession;
     private int persistentFailures = 0;
     private long lastStatusRead = 0;
+    private long nextPersistentRetry = 0;
     private boolean lastConnected = false;
     private volatile boolean pendingPreviewStart = false;
     private static final long HEARTBEAT_INTERVAL_MS = 20000L;
     private int consecutiveFailures = 0;
     private int rtspRetries = 0;
     private static final int MAX_RTSP_RETRIES = 3;
+    /** Keep the existing authenticated socket while idle. All work is serialized. */
     private final Runnable heartbeat = new Runnable() {
         @Override public void run() {
             if (!activityVisible || isFinishing() || isDestroyed()) return;
@@ -80,38 +84,40 @@ public class MainActivity extends Activity {
                 keepaliveInProgress = true;
                 boolean online = false;
                 try {
-                    if (persistentFailures < 2) {
+                    // Retry a persistent session periodically even after a previous failure;
+                    // don't permanently switch to beeping authentication on one bad response.
+                    if (persistentFailures < 2 || System.currentTimeMillis() >= nextPersistentRetry) {
                         if (idleSession == null) idleSession = new PreviewActivator.IdleSession();
                         idleSession.heartbeat();
                         online = true;
+                        persistentFailures = 0;
+                        consecutiveFailures = 0;
+                        // Query through the SAME authenticated socket; no logout/login cycle.
+                        if (shouldHeartbeat() && System.currentTimeMillis() - lastStatusRead >= 180000L) {
+                            lastStatusRead = System.currentTimeMillis();
+                            PreviewActivator.DeviceStatus data = idleSession.readDeviceStatus();
+                            runOnUiThread(() -> showDeviceStatus(data));
+                        }
                     } else {
-                        // Known working fallback: may beep as session authenticates.
+                        // Fallback is the known working heartbeat, but it can beep.
                         PreviewActivator.ping();
                         online = true;
+                        consecutiveFailures = 0;
                     }
-                    consecutiveFailures = 0;
                 } catch (Exception ex) {
                     closeIdleSession();
-                    ++persistentFailures;
-                    // One fallback attempt rather than leaving the camera offline.
-                    try { PreviewActivator.ping(); online = true; consecutiveFailures = 0; }
-                    catch (Exception ignored) { consecutiveFailures++; }
+                    persistentFailures++;
+                    nextPersistentRetry = System.currentTimeMillis() + 120000L;
+                    try {
+                        if (shouldHeartbeat()) {
+                            PreviewActivator.ping();
+                            online = true;
+                            consecutiveFailures = 0;
+                        }
+                    } catch (Exception ignored) { consecutiveFailures++; }
                 } finally { keepaliveInProgress = false; }
                 final boolean connected = online;
-                runOnUiThread(() -> showConnection(connected));
-                // Status is queried separately; never compete with the live session.
-                // Don't poll if it would interrupt control or recording.
-                if (online && shouldHeartbeat() &&
-                        System.currentTimeMillis() - lastStatusRead > 180000L) {
-                    closeIdleSession();
-                    lastStatusRead = System.currentTimeMillis();
-                    try {
-                        PreviewActivator.DeviceStatus values = PreviewActivator.readDeviceStatus();
-                        runOnUiThread(() -> showDeviceStatus(values));
-                    } catch (Exception ignored) {
-                        runOnUiThread(() -> showDeviceStatus(null));
-                    }
-                }
+                runOnUiThread(() -> { if (activityVisible) showConnection(connected); });
             });
             ui.postDelayed(this, HEARTBEAT_INTERVAL_MS);
         }
@@ -184,16 +190,16 @@ public class MainActivity extends Activity {
     private void status(String message) { if (status != null) status.setText(message); }
     private void buildHome() {
         ScrollView scroll = new ScrollView(this); homeScroll = scroll; scroll.setFillViewport(true);
-        page = column(); page.setPadding(dp(14), dp(10), dp(14), dp(14)); page.setBackgroundColor(BG);
-        scroll.addView(page); setContentView(scroll); enableInsets(page, 20);
+        page = column(); page.setPadding(dp(14), dp(6), dp(14), dp(8)); page.setBackgroundColor(BG);
+        scroll.addView(page); setContentView(scroll); enableInsets(page, 12);
         TextView brand = text("◉  YI 360 REMOTE", 23, WHITE);
         brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD); page.addView(brand);
         LinearLayout deviceRow = new LinearLayout(this); deviceRow.setOrientation(LinearLayout.HORIZONTAL);
         page.addView(deviceRow);
         batteryIndicator = text("▣ --", 15, ACCENT);
         storageIndicator = text("▤ SD --", 15, ACCENT);
-        deviceRow.addView(batteryIndicator, new LinearLayout.LayoutParams(0, dp(40), 1));
-        deviceRow.addView(storageIndicator, new LinearLayout.LayoutParams(0, dp(40), 1));
+        deviceRow.addView(batteryIndicator, new LinearLayout.LayoutParams(0, dp(34), 1));
+        deviceRow.addView(storageIndicator, new LinearLayout.LayoutParams(0, dp(34), 1));
         cameraInfo = text("●  Checking camera connection...", 13, SUBTLE); page.addView(cameraInfo);
         status = text("Ready to connect to the camera", 13, SUBTLE); page.addView(status);
 
@@ -204,7 +210,25 @@ public class MainActivity extends Activity {
         View videoSurface = previewView.getVideoSurfaceView();
         if (videoSurface instanceof SphericalGLSurfaceView)
             ((SphericalGLSurfaceView) videoSurface).setUseSensorRotation(false);
-        previewPanel.addView(previewView, new LinearLayout.LayoutParams(-1, dp(220)));
+        // A touch begun inside the panorama must never scroll its parent ScrollView.
+        // Dispatch to Media3 unchanged; do not override the spherical renderer's touch listener.
+        FrameLayout gestureGuard = new FrameLayout(this) {
+            @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                int action = event.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    ViewGroup parent = (ViewGroup)getParent();
+                    if (parent != null) parent.requestDisallowInterceptTouchEvent(true);
+                }
+                boolean handled = super.dispatchTouchEvent(event);
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    ViewGroup parent = (ViewGroup)getParent();
+                    if (parent != null) parent.requestDisallowInterceptTouchEvent(false);
+                }
+                return handled;
+            }
+        };
+        gestureGuard.addView(previewView, new FrameLayout.LayoutParams(-1, -1));
+        previewPanel.addView(gestureGuard, new LinearLayout.LayoutParams(-1, dp(220)));
         TextView hint = text("Swipe to look around • Pinch to zoom where supported", 12, SUBTLE);
         previewPanel.addView(hint);
         LinearLayout previewActions = new LinearLayout(this); previewActions.setOrientation(LinearLayout.HORIZONTAL);
@@ -256,8 +280,8 @@ public class MainActivity extends Activity {
             menu.show();
         });
         LinearLayout nav = new LinearLayout(this); nonPreviewControls.addView(nav);
-        Button gallery = button("▦ Gallery"); nav.addView(gallery, new LinearLayout.LayoutParams(0, dp(72), 1));
-        Button settings = button("⚙ Settings"); nav.addView(settings, new LinearLayout.LayoutParams(0, dp(72), 1));
+        Button gallery = button("▦ Gallery"); nav.addView(gallery, new LinearLayout.LayoutParams(0, dp(64), 1));
+        Button settings = button("⚙ Settings"); nav.addView(settings, new LinearLayout.LayoutParams(0, dp(64), 1));
         gallery.setTextSize(17); settings.setTextSize(17);
         gallery.setOnClickListener(v -> { stopPreview(); startActivity(new Intent(this, GalleryActivity.class)); });
         settings.setOnClickListener(v -> { stopPreview(); showSettings(); });
@@ -406,9 +430,10 @@ public class MainActivity extends Activity {
             if (child != previewPanel && child != nonPreviewControls)
                 child.setVisibility(fullScreen ? View.GONE : View.VISIBLE);
         }
-        previewView.getLayoutParams().height = fullScreen ?
+        View previewContainer = (View) previewView.getParent();
+        previewContainer.getLayoutParams().height = fullScreen ?
             Math.max(dp(300), getResources().getDisplayMetrics().heightPixels - dp(140)) : dp(220);
-        previewView.requestLayout();
+        previewContainer.requestLayout();
         setRequestedOrientation(fullScreen ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
         status(fullScreen ? "Fullscreen panorama — swipe to look around" : "Normal preview");
@@ -416,9 +441,10 @@ public class MainActivity extends Activity {
     @Override public void onConfigurationChanged(Configuration config) {
         super.onConfigurationChanged(config);
         if (fullScreen && previewView != null) {
-            previewView.getLayoutParams().height = Math.max(dp(240),
+            View previewContainer = (View) previewView.getParent();
+            previewContainer.getLayoutParams().height = Math.max(dp(240),
                 getResources().getDisplayMetrics().heightPixels - dp(125));
-            previewView.requestLayout();
+            previewContainer.requestLayout();
         }
     }
     private void checkCameraConnection() {

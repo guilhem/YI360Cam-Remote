@@ -68,18 +68,24 @@ public final class PreviewActivator {
         }
     }
 
-    /** Single idle control connection; only the cameraQueue thread may use this. */
+    /** A single idle camera session. Only call on MainActivity's serialized cameraQueue. */
     public static final class IdleSession implements AutoCloseable {
         private final Socket socket;
         private final InputStream input;
         private final OutputStream output;
         private final int token;
         private boolean closed;
+        // An unsupported battery-status command is NOT a dead TCP connection.
+        private boolean batteryQuerySupported = true;
+        private boolean storageQuerySupported = true;
+        private Integer cachedBattery;
+        private Integer cachedUsed;
         public IdleSession() throws Exception {
             socket = new Socket();
             try {
                 socket.connect(new InetSocketAddress(HOST, 7878), 2500);
-                socket.setSoTimeout(3000);
+                socket.setSoTimeout(2500);
+                socket.setKeepAlive(true);
                 input = socket.getInputStream();
                 output = socket.getOutputStream();
                 token = authenticate(input, output);
@@ -88,12 +94,47 @@ public final class PreviewActivator {
                 throw ex;
             }
         }
-        /** Read-only command; repeated session authentication is avoided. */
+        /** Use one authentication across ticks. If battery command is unsupported,
+         * rely on the held socket and a non-authenticating HTTP health check.
+         * Whether an open socket alone prevents YI Wi-Fi shutdown requires device testing.
+         */
         public void heartbeat() throws Exception {
-            if (closed) throw new IOException("Idle session closed");
-            JSONObject response = issue(input, output, token, 13);
-            if (response.optInt("rval", -1) != 0)
-                throw new IOException("Battery heartbeat unsupported: " + response.optInt("rval", -1));
+            if (closed || socket.isClosed()) throw new IOException("Idle session closed");
+            if (batteryQuerySupported) {
+                try {
+                    JSONObject response = issue(input, output, token, 13);
+                    if (response.optInt("rval", -1) == 0) {
+                        Integer level = percentage(response.opt("level"));
+                        if (level == null) level = percentage(response.opt("param"));
+                        if (level != null) cachedBattery = level;
+                    } else {
+                        batteryQuerySupported = false; // Firmware doesn't implement this query.
+                    }
+                } catch (java.net.SocketTimeoutException ex) {
+                    batteryQuerySupported = false; // Don't repeatedly timeout or relogin.
+                }
+            }
+            // Verify the camera is accessible without opening another control session.
+            httpPing();
+        }
+        /** Status readings through the existing session. No extra beep-producing login. */
+        public DeviceStatus readDeviceStatus() {
+            if (closed) return new DeviceStatus(cachedBattery, cachedUsed);
+            if (storageQuerySupported) {
+                try {
+                    JSONObject totalResult = issueWithType(input, output, token, 5, "total");
+                    JSONObject freeResult = issueWithType(input, output, token, 5, "free");
+                    if (totalResult.optInt("rval", -1) == 0 && freeResult.optInt("rval", -1) == 0) {
+                        Long total = count(totalResult.opt("param"));
+                        Long free = count(freeResult.opt("param"));
+                        if (total != null && free != null && free <= total) {
+                            cachedUsed = (int)Math.max(0, Math.min(100,
+                                Math.round(100.0 * (total - free) / total)));
+                        }
+                    } else { storageQuerySupported = false; }
+                } catch (Exception ignored) { storageQuerySupported = false; }
+            }
+            return new DeviceStatus(cachedBattery, cachedUsed);
         }
         @Override public void close() {
             if (closed) return;
