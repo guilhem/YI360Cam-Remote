@@ -136,13 +136,22 @@ public final class CameraSdDelete {
                 if (expectedSize <= 0 || !(image ? "img".equals(type) : "video".equals(type) || "vid".equals(type)))
                     throw new IOException("Camera returned unexpected media info for " + filename + ": " + before);
 
-                // AMBA_DEL 1281 with JSON-string param; no wildcard or directory deletes.
+                // Experimental AMBA_DEL format: the reference client embeds its supplied
+                // JSON parameter unquoted. Try a *single-element array* for exactly one
+                // camera-verified file. Never auto-retry a destructive request.
                 JSONObject result;
+                JSONObject deleteRequest = new JSONObject();
+                deleteRequest.put("msg_id", 1281);
+                deleteRequest.put("token", token);
+                JSONArray oneFile = new JSONArray();
+                oneFile.put(cameraPath);
+                deleteRequest.put("param", oneFile);
+                CameraDebugLog.add(context, "Experimental 1281 request (one file): " + CameraDebugLog.safeJson(deleteRequest));
                 try {
-                    result = command(in, out, token, 1281, cameraPath);
+                    result = commandObject(in, out, deleteRequest);
                 } catch (Exception ex) {
                     CameraDebugLog.add(context, "DELETE response unknown for " + filename + ": " + ex);
-                    throw new IOException("Delete response unknown for " + filename + ". Do not retry yet; refresh the gallery to check whether it was deleted.", ex);
+                    throw new IOException("Delete response unknown for " + filename + ". Do not retry: refresh gallery to check the file.", ex);
                 }
                 CameraDebugLog.add(context, "DELETE 1281 " + filename + ": " + CameraDebugLog.safeJson(result));
                 requireSuccess(result, "delete " + filename + " (1281)");

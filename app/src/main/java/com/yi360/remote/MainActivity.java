@@ -94,15 +94,22 @@ public class MainActivity extends Activity {
                         persistentFailures = 0;
                         consecutiveFailures = 0;
                         // Query through the SAME authenticated socket; no logout/login cycle.
-                        if (shouldHeartbeat() && System.currentTimeMillis() - lastStatusRead >= 180000L) {
+                        if (shouldHeartbeat() && System.currentTimeMillis() - lastStatusRead >= 30000L) {
                             lastStatusRead = System.currentTimeMillis();
                             PreviewActivator.DeviceStatus data = idleSession.readDeviceStatus();
-                            runOnUiThread(() -> showDeviceStatus(data));
+                            runOnUiThread(() -> { if (activityVisible) showDeviceStatus(data); });
                         }
                     } else {
-                        // Fallback is the known working heartbeat, but it can beep.
-                        PreviewActivator.ping();
-                        online = true;
+                        // If the persistent control channel was rejected, first test camera
+                        // availability without creating a new beeping authentication session.
+                        try {
+                            PreviewActivator.httpPing();
+                            online = true;
+                        } catch (Exception httpError) {
+                            // Reauthentication remains an explicit availability fallback.
+                            PreviewActivator.ping();
+                            online = true;
+                        }
                         consecutiveFailures = 0;
                     }
                 } catch (Exception ex) {
@@ -111,7 +118,9 @@ public class MainActivity extends Activity {
                     nextPersistentRetry = System.currentTimeMillis() + 120000L;
                     try {
                         if (shouldHeartbeat()) {
-                            PreviewActivator.ping();
+                            // Avoid 20-second repeated camera beeps when HTTP is still reachable.
+                            try { PreviewActivator.httpPing(); }
+                            catch (Exception httpFailure) { PreviewActivator.ping(); }
                             online = true;
                             consecutiveFailures = 0;
                         }
