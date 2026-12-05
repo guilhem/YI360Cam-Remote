@@ -1,30 +1,37 @@
 package com.yi360.remote;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.content.Context;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.Color;
-import android.graphics.Rect;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.LruCache;
 import android.view.Gravity;
+import android.view.Menu;
+import android.view.MenuItem;
 import android.view.View;
-import android.widget.Button;
-import android.widget.CheckBox;
+import android.view.ViewGroup;
+import android.widget.BaseAdapter;
 import android.widget.FrameLayout;
-import android.widget.GridLayout;
+import android.widget.GridView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
-import androidx.core.view.ViewCompat;
-import androidx.core.view.WindowInsetsCompat;
+
+import com.google.android.material.appbar.MaterialToolbar;
+import com.google.android.material.button.MaterialButton;
+import com.google.android.material.card.MaterialCardView;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.progressindicator.LinearProgressIndicator;
+import com.google.android.material.tabs.TabLayout;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -32,6 +39,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
@@ -47,10 +55,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /** Camera SD gallery: select, download, and explicitly confirmed remote deletion. */
 public class GalleryActivity extends Activity {
-    private static final int BG = 0xff101820, CARD = 0xff243344;
+    private static final int REFRESH = 1, SELECT = 2, DOWNLOAD = 3, DELETE = 4, SELECT_ALL = 5;
     private static final int PICK_FILE = 7731;
     private static final int THUMB_WIDTH = 240, THUMB_HEIGHT = 120;
     private final ExecutorService jobs = Executors.newFixedThreadPool(3);
@@ -59,79 +68,216 @@ public class GalleryActivity extends Activity {
     private Map<String, String> cameraThumbnails = Collections.emptyMap();
     private int scanGeneration;
     private final Set<String> selected = new HashSet<>();
-    private final Set<String> requestedThumbnails = new HashSet<>();
-    private final List<ThumbRequest> deferredThumbnails = new ArrayList<>();
-    private static final class ThumbRequest {
-        final String url; final View view; final ImageView image; final TextView overlay;
-        ThumbRequest(String u, View v, ImageView i, TextView o) {
-            url = u; view = v; image = i; overlay = o;
+    private final LruCache<String, Bitmap> thumbnails = new LruCache<String, Bitmap>(4 * 1024 * 1024) {
+        @Override protected int sizeOf(String key, Bitmap value) { return value.getAllocationByteCount(); }
+    };
+    private final List<String> displayed = new ArrayList<>();
+    private MaterialToolbar toolbar;
+    private LinearProgressIndicator loading;
+    private TextView info, progress, emptyTitle, emptyDetail;
+    private ImageView emptyIcon;
+    private MaterialButton retry;
+    private LinearLayout empty;
+    private GridView grid;
+    private Tiles tiles;
+    private boolean videoTab, selecting, deleting, scanning, destroyed;
+    private String scanError, partial, pendingLegacyUrl;
+    // Main-thread state for the one camera SD card. Keep an unacknowledged result across screens.
+    private static DeleteBatch pendingDelete;
+    private androidx.appcompat.app.AlertDialog deleteResult;
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        if (state != null) {
+            videoTab = state.getBoolean("videos");
+            selecting = state.getBoolean("selecting");
+            pendingLegacyUrl = state.getString("pendingSave");
+        }
+        Object retained = getLastNonConfigurationInstance();
+        if (retained instanceof String[]) Collections.addAll(selected, (String[])retained);
+        build();
+        if (pendingDelete == null) discover();
+    }
+    @Override protected void onStart() {
+        super.onStart();
+        if (pendingDelete != null) attachDelete(pendingDelete);
+        else if (deleting) {
+            deleting = false; selecting = false; selected.clear();
+            render(); discover();
         }
     }
-    private TextView info, progress;
-    private GridLayout grid;
-    private ScrollView galleryScroll;
-    private Button deleteButton;
-    private boolean videoTab = false, deleting = false;
-    private boolean destroyed = false;
-    private String pendingLegacyUrl;
+    @Override protected void onStop() {
+        if (pendingDelete != null && pendingDelete.screen.get() == this) pendingDelete.screen.clear();
+        if (deleteResult != null) { deleteResult.dismiss(); deleteResult = null; }
+        super.onStop();
+    }
+    @Override public Object onRetainNonConfigurationInstance() { return selected.toArray(new String[0]); }
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putBoolean("videos", videoTab);
+        out.putBoolean("selecting", selecting);
+        out.putString("pendingSave", pendingLegacyUrl);
+    }
 
-    @Override public void onCreate(Bundle state) { super.onCreate(state); build(); discover(); }
-    private int dp(int n) { return (int)(n * getResources().getDisplayMetrics().density + .5f); }
-    private TextView label(String name, int size) {
-        TextView t = new TextView(this); t.setText(name); t.setTextColor(Color.WHITE);
-        t.setTextSize(size); t.setPadding(dp(6), dp(9), dp(6), dp(9)); return t;
+    private int dp(int value) { return RemoteUi.dp(this, value); }
+    private int color(int attribute) { return RemoteUi.color(this, attribute); }
+
+    private TextView text(int appearance) {
+        TextView view = new TextView(this);
+        view.setTextAppearance(appearance);
+        return view;
     }
-    private Button button(String name) {
-        Button b = new Button(this); b.setText(name); b.setAllCaps(false);
-        b.setTextColor(Color.WHITE); b.setBackgroundTintList(ColorStateList.valueOf(CARD));
-        return b;
-    }
+
     private void build() {
-        galleryScroll = new ScrollView(this);
-        LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(BG); root.setPadding(dp(12), dp(10), dp(12), dp(12));
-        galleryScroll.addView(root); setContentView(galleryScroll);
-        ViewCompat.setOnApplyWindowInsetsListener(root, (v,insets) -> {
-            int safe = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom;
-            root.setPadding(dp(12), dp(10), dp(12), dp(18) + safe);
-            return insets;
-        }); ViewCompat.requestApplyInsets(root);
-        root.addView(label("YI 360 • Camera Gallery", 23));
-        Button back = button("← Back to camera"); root.addView(back); back.setOnClickListener(v -> finish());
-        info = label("Finding camera media folders...", 13); root.addView(info);
-        LinearLayout tabs = new LinearLayout(this); root.addView(tabs);
-        Button photos = button("Photos"), videos = button("Videos");
-        tabs.addView(photos, new LinearLayout.LayoutParams(0, dp(58), 1));
-        tabs.addView(videos, new LinearLayout.LayoutParams(0, dp(58), 1));
-        photos.setOnClickListener(v -> { videoTab = false; render(); });
-        videos.setOnClickListener(v -> { videoTab = true; render(); });
-        LinearLayout actions = new LinearLayout(this); root.addView(actions);
-        Button selectAll = button("Select all"), clear = button("Clear");
-        Button download = button("↓ Download selected");
-        actions.addView(selectAll, new LinearLayout.LayoutParams(0, dp(58), 1));
-        actions.addView(clear, new LinearLayout.LayoutParams(0, dp(58), 1));
-        actions.addView(download, new LinearLayout.LayoutParams(0, dp(58), 2));
-        selectAll.setOnClickListener(v -> { if (!deleting) { selected.addAll(visible()); render(); } });
-        clear.setOnClickListener(v -> { if (!deleting) { selected.clear(); render(); } });
-        download.setOnClickListener(v -> { if (!deleting) downloadList(new ArrayList<>(selected)); });
-        LinearLayout selectionRow = new LinearLayout(this);
-        selectionRow.setGravity(Gravity.CENTER_VERTICAL); root.addView(selectionRow);
-        progress = label("0 selected • DCIM/Yi360", 12);
-        selectionRow.addView(progress, new LinearLayout.LayoutParams(0, dp(56), 1));
-        deleteButton = button("🗑 Delete");
-        deleteButton.setTextSize(14); deleteButton.setBackgroundTintList(ColorStateList.valueOf(0xff963544));
-        selectionRow.addView(deleteButton, new LinearLayout.LayoutParams(dp(110), dp(54)));
-        deleteButton.setOnClickListener(v -> confirmDelete());
-        updateSelectionStatus();
-        Button refresh = button("↻ Refresh gallery"); root.addView(refresh);
-        refresh.setOnClickListener(v -> { if (!deleting) discover(); });
-        grid = new GridLayout(this); grid.setColumnCount(2); root.addView(grid);
-        galleryScroll.getViewTreeObserver().addOnScrollChangedListener(this::loadVisibleThumbnails);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        setContentView(root);
+        RemoteUi.insets(this, root);
+        toolbar = RemoteUi.toolbar(this, "Gallery", true);
+        root.addView(toolbar);
+        toolbar.setNavigationOnClickListener(v -> leaveSelectionOrFinish());
+        toolbar.setOnMenuItemClickListener(item -> {
+            switch (item.getItemId()) {
+                case REFRESH: discover(); break;
+                case SELECT: selecting = true; render(); break;
+                case SELECT_ALL: selected.addAll(displayed); render(); break;
+                case DOWNLOAD: downloadList(new ArrayList<>(selected)); break;
+                case DELETE: confirmDelete(); break;
+                default: return false;
+            }
+            return true;
+        });
+
+        TabLayout tabs = new TabLayout(this);
+        tabs.addTab(tabs.newTab().setText("Photos"), !videoTab);
+        tabs.addTab(tabs.newTab().setText("Videos"), videoTab);
+        root.addView(tabs);
+        tabs.addOnTabSelectedListener(new TabLayout.OnTabSelectedListener() {
+            @Override public void onTabSelected(TabLayout.Tab tab) {
+                videoTab = tab.getPosition() == 1;
+                render();
+                grid.setSelection(0);
+            }
+            @Override public void onTabUnselected(TabLayout.Tab tab) {}
+            @Override public void onTabReselected(TabLayout.Tab tab) {}
+        });
+        loading = new LinearProgressIndicator(this);
+        loading.setIndeterminate(true);
+        root.addView(loading, -1, dp(4));
+        info = text(com.google.android.material.R.style.TextAppearance_Material3_BodySmall);
+        info.setPadding(dp(16), dp(6), dp(16), dp(6));
+        root.addView(info);
+
+        FrameLayout body = new FrameLayout(this);
+        root.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
+        grid = new GridView(this);
+        grid.setNumColumns(GridView.AUTO_FIT);
+        grid.setColumnWidth(dp(132));
+        grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
+        grid.setPadding(dp(12), dp(12), dp(12), dp(12));
+        grid.setHorizontalSpacing(dp(8)); grid.setVerticalSpacing(dp(8));
+        grid.setClipToPadding(false);
+        grid.setDrawSelectorOnTop(true);
+        tiles = new Tiles(); grid.setAdapter(tiles); body.addView(grid);
+        grid.setOnItemClickListener((parent, view, position, id) -> {
+            if (deleting) return;
+            String url = displayed.get(position);
+            if (selecting) toggleSelection(url);
+            else if (MediaTransfer.isVideo(url)) openVideo(url); else openPhoto(url);
+        });
+        grid.setOnItemLongClickListener((parent, view, position, id) -> {
+            if (!deleting) { selecting = true; toggleSelection(displayed.get(position)); }
+            return true;
+        });
+
+        empty = new LinearLayout(this);
+        empty.setOrientation(LinearLayout.VERTICAL); empty.setGravity(Gravity.CENTER);
+        empty.setPadding(dp(24), dp(8), dp(24), dp(8));
+        body.addView(empty, new FrameLayout.LayoutParams(-1, -1));
+        emptyIcon = new ImageView(this);
+        emptyIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        emptyIcon.setImageTintList(ColorStateList.valueOf(color(com.google.android.material.R.attr.colorOnSurfaceVariant)));
+        empty.addView(emptyIcon, dp(40), dp(40));
+        emptyTitle = text(com.google.android.material.R.style.TextAppearance_Material3_TitleMedium);
+        emptyTitle.setGravity(Gravity.CENTER);
+        emptyTitle.setPadding(0, dp(12), 0, dp(4));
+        empty.addView(emptyTitle);
+        emptyDetail = text(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium);
+        emptyDetail.setGravity(Gravity.CENTER);
+        empty.addView(emptyDetail);
+        retry = new MaterialButton(this); retry.setText("Try again");
+        retry.setOnClickListener(v -> discover());
+        empty.addView(retry, -2, -2);
+        progress = text(com.google.android.material.R.style.TextAppearance_Material3_BodySmall);
+        progress.setPadding(dp(16), dp(8), dp(16), dp(8));
+        progress.setVisibility(View.GONE);
+        root.addView(progress);
     }
+
+    private void toggleSelection(String url) {
+        if (!selected.add(url)) selected.remove(url);
+        tiles.notifyDataSetChanged();
+        updateSelectionStatus();
+    }
+
+    private void leaveSelectionOrFinish() {
+        if (selecting && !deleting) { selecting = false; selected.clear(); render(); }
+        else finish();
+    }
+    @Override public void onBackPressed() { leaveSelectionOrFinish(); }
+
+    private void action(Menu menu, int id, String label, int icon, boolean enabled, int placement) {
+        MenuItem item = menu.add(Menu.NONE, id, Menu.NONE, label);
+        if (icon != 0) {
+            item.setIcon(icon);
+            item.setIconTintList(ColorStateList.valueOf(color(com.google.android.material.R.attr.colorOnSurface)));
+        }
+        item.setEnabled(enabled).setShowAsAction(placement);
+    }
+
     private void updateSelectionStatus() {
-        if (progress != null && !deleting)
-            progress.setText(selected.size() + " selected • " + (videoTab ? "Videos" : "Photos") + " • DCIM/Yi360");
-        if (deleteButton != null) deleteButton.setEnabled(!deleting && !selected.isEmpty());
+        toolbar.setTitle(selecting ? selected.size() + " selected" : "Gallery");
+        toolbar.setNavigationContentDescription(selecting ? "Exit selection" : "Back to camera");
+        Menu menu = toolbar.getMenu();
+        menu.clear();
+        if (selecting) {
+            action(menu, DOWNLOAD, "Download", R.drawable.ic_gallery_download,
+                !selected.isEmpty() && !deleting, MenuItem.SHOW_AS_ACTION_IF_ROOM);
+            action(menu, DELETE, "Delete from camera", R.drawable.ic_gallery_delete,
+                !selected.isEmpty() && !deleting, MenuItem.SHOW_AS_ACTION_IF_ROOM);
+            action(menu, SELECT_ALL, videoTab ? "Select all videos" : "Select all photos", 0,
+                !displayed.isEmpty() && !deleting, MenuItem.SHOW_AS_ACTION_NEVER);
+        } else {
+            action(menu, SELECT, "Select items", R.drawable.ic_gallery_select,
+                !displayed.isEmpty(), MenuItem.SHOW_AS_ACTION_IF_ROOM);
+            action(menu, REFRESH, "Refresh gallery", R.drawable.ic_gallery_refresh,
+                !scanning, MenuItem.SHOW_AS_ACTION_IF_ROOM);
+        }
+    }
+
+    private void showState() {
+        boolean noItems = displayed.isEmpty();
+        empty.setVisibility(noItems ? View.VISIBLE : View.GONE);
+        grid.setVisibility(noItems ? View.GONE : View.VISIBLE);
+        loading.setVisibility(scanning ? View.VISIBLE : View.GONE);
+        String notice = scanError != null ? scanError : partial;
+        info.setVisibility(!noItems && notice != null ? View.VISIBLE : View.GONE);
+        info.setText(notice);
+        if (!noItems) return;
+        String subject = videoTab ? "videos" : "photos";
+        emptyIcon.setImageResource(videoTab ? R.drawable.ic_gallery_video : R.drawable.ic_gallery_photo);
+        emptyIcon.setVisibility(scanning ? View.GONE : View.VISIBLE);
+        emptyTitle.setText(deleting ? "Updating the camera card…" : scanning ? "Reading camera files…" : scanError != null ? "Camera gallery unavailable"
+            : partial != null ? "No " + subject + " in the folders read" : "No " + subject + " on the camera");
+        String detail = scanError != null ? "Connect to the camera’s Wi-Fi and try again. " + scanError : partial;
+        emptyDetail.setText(detail);
+        emptyDetail.setVisibility(detail != null ? View.VISIBLE : View.GONE);
+        retry.setVisibility(!scanning && notice != null ? View.VISIBLE : View.GONE);
+    }
+
+    private void operation(String message) {
+        progress.setText(message);
+        progress.setVisibility(View.VISIBLE);
     }
     private List<String> visible() {
         List<String> list = new ArrayList<>();
@@ -140,7 +286,8 @@ public class GalleryActivity extends Activity {
     }
     private void discover() {
         int generation = ++scanGeneration;
-        info.setText("Scanning camera DCIM folders...");
+        scanning = true; scanError = null; partial = null;
+        showState(); updateSelectionStatus();
         jobs.execute(() -> {
             CameraIndex index = new CameraIndex();
             try {
@@ -148,8 +295,12 @@ public class GalleryActivity extends Activity {
                 displayIndex(index, generation, true);
             } catch (IOException ex) {
                 runOnUiThread(() -> {
-                    if (!destroyed && !deleting && generation == scanGeneration)
-                        info.setText("Cannot read camera gallery: " + ex.getMessage());
+                    if (destroyed || deleting || generation != scanGeneration) return;
+                    scanning = false;
+                    String detail = ex.getMessage();
+                    scanError = detail != null && detail.startsWith("HTTP ")
+                        ? "The camera returned " + detail + "." : "The camera did not respond.";
+                    showState(); updateSelectionStatus();
                 });
             }
         });
@@ -161,25 +312,20 @@ public class GalleryActivity extends Activity {
             return byName != 0 ? byName : b.compareToIgnoreCase(a);
         });
         Map<String, String> thumbnails = index.matchThumbnails();
-        String details = " across " + index.readFolders + " DCIM folders"
-            + (finished ? index.warning() : " • Scanning…");
+        String warning = finished ? index.warning() : "";
         runOnUiThread(() -> {
             if (destroyed || deleting || generation != scanGeneration) return;
+            scanning = !finished;
+            partial = warning.isEmpty() ? null : warning;
             boolean changed = !all.equals(found) || !cameraThumbnails.equals(thumbnails);
             if (finished) selected.retainAll(found);
             if (changed) {
                 all.clear(); all.addAll(found);
                 cameraThumbnails = thumbnails;
             }
-            if (changed || grid.getChildCount() == 0) render(); else updateSelectionStatus();
-            info.setText("Found " + count(false) + " photos and " + count(true) + " videos" + details);
+            if (changed) render(); else { showState(); updateSelectionStatus(); }
         });
     }
-    private int count(boolean videos) {
-        int n = 0; for (String file : all) if (MediaTransfer.isVideo(file) == videos) n++;
-        return n;
-    }
-
     static class CameraIndex {
         static final String ROOT = "http://192.168.42.1/DCIM/";
         static final int MAX_FOLDERS = 80, MAX_PAGE_BYTES = 2_000_000;
@@ -231,7 +377,7 @@ public class GalleryActivity extends Activity {
             if (unreadableFolders > 0) reasons.add(unreadableFolders + " unreadable folder(s)");
             if (folderLimit) reasons.add(MAX_FOLDERS + "-folder limit reached");
             if (pageLimit) reasons.add("directory listing truncated");
-            return reasons.isEmpty() ? "" : " • Partial results: " + String.join(", ", reasons);
+            return reasons.isEmpty() ? "" : "Partial results: " + String.join(", ", reasons);
         }
 
         List<String> links(String folder) throws IOException {
@@ -307,40 +453,60 @@ public class GalleryActivity extends Activity {
     }
 
     private void render() {
-        grid.removeAllViews(); requestedThumbnails.clear(); deferredThumbnails.clear();
-        updateSelectionStatus();
-        List<String> files = visible();
-        if (files.isEmpty()) { grid.addView(label("No " + (videoTab ? "videos" : "photos") + " found", 15)); return; }
-        for (String url : files) addTile(url);
-        grid.post(this::loadVisibleThumbnails);
+        displayed.clear(); displayed.addAll(visible());
+        tiles.notifyDataSetChanged();
+        showState(); updateSelectionStatus();
     }
-    private void addTile(String url) {
-        boolean video = MediaTransfer.isVideo(url);
-        LinearLayout tile = new LinearLayout(this); tile.setOrientation(LinearLayout.VERTICAL);
-        tile.setBackgroundColor(CARD); tile.setPadding(dp(3), dp(3), dp(3), dp(3));
-        GridLayout.LayoutParams p = new GridLayout.LayoutParams();
-        p.width = (getResources().getDisplayMetrics().widthPixels - dp(42)) / 2;
-        p.setMargins(dp(3), dp(3), dp(3), dp(3)); grid.addView(tile, p);
-        FrameLayout frame = new FrameLayout(this); tile.addView(frame, new LinearLayout.LayoutParams(-1, dp(128)));
-        ImageView image = new ImageView(this); image.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        image.setBackgroundColor(0xff304257); frame.addView(image, new FrameLayout.LayoutParams(-1,-1));
-        TextView overlay = label(video ? "▶ VIDEO" : "◉ PHOTO", 13); overlay.setBackgroundColor(0x77000000);
-        frame.addView(overlay, new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.LEFT));
-        frame.setOnClickListener(v -> { if (video) openVideo(url); else openPhoto(url); });
-        TextView file = label(MediaTransfer.name(url),11); file.setMaxLines(2); tile.addView(file);
-        CheckBox check = new CheckBox(this); check.setText("Select"); check.setTextColor(Color.WHITE);
-        check.setChecked(selected.contains(url)); tile.addView(check);
-        check.setOnCheckedChangeListener((b,checked) -> {
-            if (deleting) { check.setChecked(selected.contains(url)); return; }
-            if (checked) selected.add(url); else selected.remove(url);
-            updateSelectionStatus();
-        });
-        Button save = button("↓ Save"); tile.addView(save);
-        save.setOnClickListener(v -> downloadList(Collections.singletonList(url)));
-        String sidecar = cameraThumbnails.get(url);
-        Bitmap cached = readCachedThumbnail(sidecar != null ? sidecar : url);
-        if (cached != null) image.setImageBitmap(cached);
-        else deferredThumbnails.add(new ThumbRequest(url, frame, image, overlay));
+
+    private final class Tiles extends BaseAdapter {
+        @Override public int getCount() { return displayed.size(); }
+        @Override public String getItem(int position) { return displayed.get(position); }
+        @Override public long getItemId(int position) { return position; }
+
+        @Override public View getView(int position, View recycled, ViewGroup parent) {
+            Tile tile;
+            if (recycled == null) {
+                MaterialCardView card = (MaterialCardView)getLayoutInflater().inflate(R.layout.gallery_media_tile, parent, false);
+                tile = new Tile(card);
+                card.setTag(tile);
+            } else tile = (Tile)recycled.getTag();
+            String url = getItem(position);
+            String filename = MediaTransfer.name(url);
+            boolean checked = selecting && selected.contains(url);
+            tile.card.setStrokeWidth(checked ? dp(3) : 0);
+            tile.card.setSelected(checked);
+            tile.card.setContentDescription(filename + (checked ? ", selected" : ""));
+            tile.checked.setVisibility(checked ? View.VISIBLE : View.GONE);
+            tile.name.setText(filename);
+            String sidecar = cameraThumbnails.get(url);
+            String key = sidecar != null ? sidecar : url;
+            if (!key.equals(tile.key) || tile.generation != scanGeneration) {
+                if (tile.pending != null) tile.pending.cancel(false);
+                tile.key = key; tile.generation = scanGeneration;
+                tile.icon.setImageResource(MediaTransfer.isVideo(url) ? R.drawable.ic_gallery_video : R.drawable.ic_gallery_photo);
+                Bitmap cached = thumbnails.get(key);
+                tile.image.setImageBitmap(cached);
+                if (cached == null) requestThumbnail(url, sidecar, tile);
+            }
+            return tile.card;
+        }
+    }
+
+    private final class Tile {
+        final MaterialCardView card;
+        final TextView name;
+        final ImageView image, icon, checked;
+        String key;
+        int generation;
+        Future<?> pending;
+        Tile(MaterialCardView card) {
+            this.card = card;
+            card.setStrokeColor(color(androidx.appcompat.R.attr.colorPrimary));
+            name = card.findViewById(R.id.gallery_filename);
+            image = card.findViewById(R.id.gallery_thumbnail);
+            icon = card.findViewById(R.id.gallery_placeholder);
+            checked = card.findViewById(R.id.gallery_checked);
+        }
     }
     private void openVideo(String url) {
         Intent in = new Intent(this, PanoramaVideoActivity.class); in.putExtra("camera_url",url); startActivity(in);
@@ -361,20 +527,14 @@ public class GalleryActivity extends Activity {
         File f = thumbFile(url);
         return f.isFile() ? BitmapFactory.decodeFile(f.getAbsolutePath()) : null;
     }
-    private void loadVisibleThumbnails() {
-        if (destroyed) return;
-        java.util.Iterator<ThumbRequest> it = deferredThumbnails.iterator();
-        while (it.hasNext()) {
-            ThumbRequest req = it.next(); Rect r = new Rect();
-            if (req.view.getGlobalVisibleRect(r) && r.height() > 0) {
-                requestThumbnail(req.url,req.image,req.overlay); it.remove();
+    private void requestThumbnail(String url, String sidecar, Tile tile) {
+        String key = tile.key;
+        tile.pending = jobs.submit(() -> {
+            Bitmap cached = readCachedThumbnail(key);
+            if (cached != null) {
+                publishThumbnail(key, cached, tile);
+                return;
             }
-        }
-    }
-    private void requestThumbnail(String url, ImageView image, TextView overlay) {
-        if (!requestedThumbnails.add(url)) return;
-        String sidecar = cameraThumbnails.get(url);
-        jobs.execute(() -> {
             Bitmap thumb = null;
             if (sidecar != null) {
                 try { thumb = decodeThumbnail(sidecar, 1); } catch (IOException | RuntimeException ignored) {}
@@ -404,12 +564,14 @@ public class GalleryActivity extends Activity {
                     }
                 }
             } catch (Exception ignored) {}
-            final Bitmap result = thumb;
-            runOnUiThread(() -> {
-                if (destroyed) { if (result != null) result.recycle(); return; }
-                if (result != null) image.setImageBitmap(result);
-                else if (MediaTransfer.isVideo(url)) overlay.setText("▶ 360 VIDEO");
-            });
+            if (thumb != null) publishThumbnail(key, thumb, tile);
+        });
+    }
+    private void publishThumbnail(String key, Bitmap thumb, Tile tile) {
+        runOnUiThread(() -> {
+            if (destroyed) { thumb.recycle(); return; }
+            thumbnails.put(key, thumb);
+            if (key.equals(tile.key)) tile.image.setImageBitmap(thumb);
         });
     }
     private static Bitmap decodeThumbnail(String url, int sampleSize) throws IOException {
@@ -424,7 +586,7 @@ public class GalleryActivity extends Activity {
         } finally { c.disconnect(); }
     }
     private void confirmDelete() {
-        if (deleting || selected.isEmpty()) return;
+        if (pendingDelete != null || selected.isEmpty()) return;
         // Capture a stable snapshot: gallery selections may span photos and videos.
         List<String> targets = new ArrayList<>(selected);
         java.util.Collections.sort(targets);
@@ -432,7 +594,7 @@ public class GalleryActivity extends Activity {
         for (String target : targets) {
             if (MediaTransfer.isVideo(target)) videos++; else photos++;
         }
-        new AlertDialog.Builder(this)
+        new MaterialAlertDialogBuilder(this)
             .setTitle("Delete from camera SD card?")
             .setMessage("Permanently delete " + targets.size() + " selected file(s) from the camera?\n"
                 + photos + " photo(s), " + videos + " video(s).\n\n"
@@ -442,50 +604,92 @@ public class GalleryActivity extends Activity {
             .show();
     }
     private void deleteSelected(List<String> targets) {
-        if (deleting) return;
-        ++scanGeneration;
-        deleting = true;
-        updateSelectionStatus();
-        progress.setText("Deleting " + targets.size() + " file(s) from camera...");
-        downloads.execute(() -> {
-            int removed = 0; final List<String> errors = new ArrayList<>();
-            for (int i = 0; i < targets.size(); i++) {
-                final String address = targets.get(i);
-                final int number = i + 1;
-                runOnUiThread(() -> {
-                    if (!destroyed) progress.setText("Deleting " + number + "/" + targets.size() + " • " + MediaTransfer.name(address));
-                });
+        if (pendingDelete != null) { attachDelete(pendingDelete); return; }
+        DeleteBatch batch = new DeleteBatch(targets);
+        pendingDelete = batch;
+        attachDelete(batch);
+        Context app = getApplicationContext();
+        downloads.execute(() -> batch.run(app));
+    }
+
+    private static final class DeleteBatch {
+        final List<String> targets;
+        final Handler ui = new Handler(Looper.getMainLooper());
+        WeakReference<GalleryActivity> screen = new WeakReference<>(null);
+        int confirmed;
+        String progress, error;
+        boolean finished;
+
+        DeleteBatch(List<String> targets) {
+            this.targets = targets;
+            progress = "Deleting " + targets.size() + " file(s) from camera…";
+        }
+
+        void run(Context app) {
+            int removed = 0;
+            String failure = null;
+            for (String url : targets) {
+                String step = "Deleting " + (removed + 1) + "/" + targets.size() + " • " + MediaTransfer.name(url);
+                ui.post(() -> { progress = step; notifyScreen(); });
                 try {
-                    CameraSdDelete.delete(this, address);
+                    CameraSdDelete.delete(app, url);
                     removed++;
-                    runOnUiThread(() -> {
-                        selected.remove(address);
-                        all.remove(address);
-                    });
                 } catch (Exception ex) {
-                    errors.add(MediaTransfer.name(address) + ": " + (ex.getMessage() == null ? ex.toString() : ex.getMessage()));
-                    // A failed or unknown response may indicate loss of camera connectivity.
-                    // Stop the batch instead of risking further operations.
+                    failure = MediaTransfer.name(url) + ": " + (ex.getMessage() == null ? ex.toString() : ex.getMessage());
                     break;
                 }
             }
             int success = removed;
-            String result = "Confirmed deleted: " + success + " of " + targets.size() + ".";
-            if (!errors.isEmpty()) result += "\n\nStopped on error:\n" + errors.get(0);
-            String details = result;
-            runOnUiThread(() -> {
-                if (destroyed) return;
-                deleting = false;
-                info.setText("Showing " + count(false) + " photos and " + count(true) + " videos • Refresh to scan the card");
-                render();
-                progress.setText("SD delete complete • " + success + " confirmed");
-                new AlertDialog.Builder(this)
-                    .setTitle(errors.isEmpty() ? "Camera files deleted" : "SD deletion stopped")
-                    .setMessage(details)
-                    .setPositiveButton("OK", null)
-                    .show();
+            String problem = failure;
+            ui.post(() -> {
+                confirmed = success; error = problem; finished = true; notifyScreen();
             });
-        });
+        }
+
+        void notifyScreen() {
+            GalleryActivity owner = screen.get();
+            if (owner != null && !owner.isFinishing()) owner.showDelete(this);
+        }
+    }
+
+    private void attachDelete(DeleteBatch batch) {
+        batch.screen = new WeakReference<>(this);
+        ++scanGeneration; scanning = false;
+        selected.addAll(batch.targets);
+        showDelete(batch);
+    }
+
+    private void showDelete(DeleteBatch batch) {
+        if (pendingDelete != batch) return;
+        if (!batch.finished) {
+            if (!deleting) {
+                deleting = true; selecting = true;
+                showState(); updateSelectionStatus();
+            }
+            operation(batch.progress);
+            return;
+        }
+        if (deleteResult != null) return;
+        deleting = false;
+        List<String> removed = batch.targets.subList(0, batch.confirmed);
+        selected.removeAll(removed); all.removeAll(removed);
+        selecting = !selected.isEmpty();
+        render();
+        operation("SD delete complete • " + batch.confirmed + " confirmed");
+        String details = "Confirmed deleted: " + batch.confirmed + " of " + batch.targets.size() + ".";
+        if (batch.error != null) details += "\n\nStopped on error:\n" + batch.error;
+        deleteResult = new MaterialAlertDialogBuilder(this)
+            .setTitle(batch.error == null ? "Camera files deleted" : "SD deletion stopped")
+            .setMessage(details)
+            .setPositiveButton("OK", (dialog, which) -> acknowledgeDelete(batch))
+            .setOnCancelListener(dialog -> acknowledgeDelete(batch))
+            .show();
+        discover();
+    }
+
+    private void acknowledgeDelete(DeleteBatch batch) {
+        if (pendingDelete == batch) pendingDelete = null;
+        deleteResult = null;
     }
     private void downloadList(List<String> files) {
         if (deleting) return;
@@ -498,7 +702,7 @@ public class GalleryActivity extends Activity {
             save.putExtra(Intent.EXTRA_TITLE, MediaTransfer.name(pendingLegacyUrl));
             startActivityForResult(save,PICK_FILE); return;
         }
-        progress.setText("Queued " + files.size() + " files for download...");
+        operation("Queued " + files.size() + " files for download...");
         downloads.execute(() -> {
             int saved=0, skipped=0, failed=0;
             for (int i=0;i<files.size();i++) {
@@ -510,17 +714,17 @@ public class GalleryActivity extends Activity {
                             int pct=(int)Math.min(100,received*100L/total);
                             int old=reported.get();
                             if (pct>=old+5 && reported.compareAndSet(old,pct))
-                                runOnUiThread(() -> { if (!destroyed) progress.setText("File "+index+"/"+files.size()+" • "+pct+"% • "+MediaTransfer.name(url)); });
+                                runOnUiThread(() -> { if (!destroyed) operation("File "+index+"/"+files.size()+" • "+pct+"% • "+MediaTransfer.name(url)); });
                         }
                     });
                     if (fresh) saved++; else skipped++;
                 } catch (Exception ex) {
                     failed++; String error=ex.getMessage();
-                    runOnUiThread(() -> { if (!destroyed) progress.setText("Download error: "+error); });
+                    runOnUiThread(() -> { if (!destroyed) operation("Download error: "+error); });
                 }
             }
             final String message="Downloads complete: "+saved+" saved, "+skipped+" already on phone, "+failed+" failed. DCIM/Yi360";
-            runOnUiThread(() -> { if (!destroyed) { progress.setText(message); toast(message); } });
+            runOnUiThread(() -> { if (!destroyed) { operation(message); toast(message); } });
         });
     }
     private void toast(String s) { Toast.makeText(this,s,Toast.LENGTH_LONG).show(); }

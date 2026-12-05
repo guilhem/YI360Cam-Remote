@@ -2,7 +2,6 @@ package com.yi360.remote;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.bluetooth.BluetoothDevice;
 import android.content.ClipData;
 import android.content.ClipDescription;
@@ -19,16 +18,18 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.PersistableBundle;
 import android.provider.Settings;
-import android.text.InputType;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 
-import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
+
+import com.google.android.material.button.MaterialButton;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.textfield.TextInputLayout;
 
 import java.io.IOException;
 import java.net.InetAddress;
@@ -41,6 +42,11 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
     private LanRtspSession session;
     private CameraWifiProvisioner provisioner;
     private LinearLayout devices;
+    private View setupCard, previewCard, progress;
+    private TextView hostLabel;
+    private TextInputLayout ssidLayout;
+    private Button change;
+    private boolean editingNetwork;
     private EditText ssid;
     private EditText password;
     private Button scan;
@@ -73,48 +79,40 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
                 return false;
             }
         });
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
-        int padding = Math.round(16 * getResources().getDisplayMetrics().density);
-        page.setPadding(padding, padding, padding, padding);
-        scroll.addView(page);
-        setContentView(scroll);
-        ViewCompat.setOnApplyWindowInsetsListener(scroll, (view, insets) -> {
-            androidx.core.graphics.Insets bars = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-            return insets;
+        setContentView(R.layout.camera_network);
+        LinearLayout root = findViewById(R.id.network_root);
+        root.addView(RemoteUi.toolbar(this, "Camera Wi-Fi", true), 0);
+        RemoteUi.insets(this, root);
+        setupCard = findViewById(R.id.network_setup);
+        previewCard = findViewById(R.id.network_preview);
+        progress = findViewById(R.id.network_progress);
+        status = findViewById(R.id.network_status);
+        hostLabel = findViewById(R.id.network_camera_ip);
+        ssidLayout = findViewById(R.id.network_ssid_layout);
+        ssid = findViewById(R.id.network_ssid);
+        password = findViewById(R.id.network_password);
+        scan = findViewById(R.id.network_scan);
+        cancel = findViewById(R.id.network_cancel);
+        devices = findViewById(R.id.network_devices);
+        stream = findViewById(R.id.network_stream);
+        address = findViewById(R.id.network_address);
+        copy = findViewById(R.id.network_copy);
+        forget = findViewById(R.id.network_forget);
+        change = findViewById(R.id.network_change);
+        change.setOnClickListener(v -> {
+            editingNetwork = !editingNetwork;
+            updatePanels();
         });
-
-        TextView title = new TextView(this);
-        title.setText("Camera Wi-Fi and RTSP");
-        title.setTextSize(24);
-        page.addView(title);
-        ssid = field(page, "Wi-Fi network name", InputType.TYPE_CLASS_TEXT);
-        password = field(page, "Wi-Fi password", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        password.setSaveEnabled(false);
-        scan = button(page, "Find the camera by Bluetooth", this::requestScan);
-        cancel = button(page, "Cancel Bluetooth setup", () -> {
+        scan.setOnClickListener(v -> requestScan());
+        cancel.setOnClickListener(v -> {
             provisioner.cancel();
             onError("Bluetooth setup cancelled.");
         });
-        cancel.setEnabled(false);
-        devices = new LinearLayout(this);
-        devices.setOrientation(LinearLayout.VERTICAL);
-        page.addView(devices);
-        status = new TextView(this);
-        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        status.setText("Turn on the camera and enter the Wi-Fi network it should join.");
-        page.addView(status);
-        button(page, "Open Android Wi-Fi settings",
-            () -> startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)));
-        stream = button(page, "Start RTSP preview", this::toggleStream);
-        stream.setEnabled(false);
-        address = new TextView(this);
-        address.setTextIsSelectable(true);
-        page.addView(address);
-        copy = button(page, "Copy RTSP address", () -> {
+        findViewById(R.id.network_settings).setOnClickListener(v ->
+            startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)));
+        stream.setOnClickListener(v -> toggleStream());
+        forget.setOnClickListener(v -> confirmForgetPreview());
+        copy.setOnClickListener(v -> {
             ClipData clip = ClipData.newPlainText("Camera RTSP", streamUrl);
             if (Build.VERSION.SDK_INT >= 33 && URI.create(streamUrl).getRawUserInfo() != null) {
                 PersistableBundle extras = new PersistableBundle();
@@ -122,11 +120,10 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
                 clip.getDescription().setExtras(extras);
             }
             ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(clip);
+            if (Build.VERSION.SDK_INT < 33) {
+                android.widget.Toast.makeText(this, "RTSP address copied", android.widget.Toast.LENGTH_SHORT).show();
+            }
         });
-        copy.setEnabled(false);
-        forget = button(page, "Forget pending preview", this::confirmForgetPreview);
-        forget.setVisibility(View.GONE);
-        scan.setEnabled(false);
         String savedIp = state == null ? null : state.getString("cameraIp");
         CAMERA_QUEUE.execute(() -> {
             String pendingHost = session.pendingHost();
@@ -142,8 +139,7 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
             stream.setText("Stop RTSP preview");
             stream.setEnabled(true);
             forget.setVisibility(View.VISIBLE);
-            status.setText("A previous RTSP preview may still be running at " + pendingHost
-                + ". Rejoin the camera's Wi-Fi network to stop it.");
+            status.setText("A previous preview may still be running. Rejoin the camera's Wi-Fi network to stop it.");
         } else {
             scan.setEnabled(true);
             if (savedIp != null && CameraWifiProvisioner.isCameraIpv4(savedIp)) {
@@ -152,30 +148,36 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
                 status.setText("Start the RTSP preview on the same Wi-Fi, or pair again if the camera disconnected.");
             }
         }
+        updatePanels();
     }
 
-    private EditText field(LinearLayout parent, String hint, int inputType) {
-        EditText text = new EditText(this);
-        text.setInputType(inputType);
-        text.setHint(hint);
-        text.setSingleLine();
-        parent.addView(text);
-        return text;
+    private void updatePanels() {
+        boolean paired = cameraIp != null;
+        boolean configuring = !paired || editingNetwork;
+        setupCard.setVisibility(configuring ? View.VISIBLE : View.GONE);
+        previewCard.setVisibility(configuring ? View.GONE : View.VISIBLE);
+        hostLabel.setText(paired ? "Camera IP · " + cameraIp : "");
+        change.setVisibility(paired && !streamBusy && !stopPending && streamUrl == null ? View.VISIBLE : View.GONE);
+        change.setText(editingNetwork ? "Back to preview" : "Set up Wi-Fi again");
+        cancel.setVisibility(cancel.isEnabled() ? View.VISIBLE : View.GONE);
+        address.setVisibility(streamUrl != null ? View.VISIBLE : View.GONE);
+        copy.setVisibility(streamUrl != null ? View.VISIBLE : View.GONE);
+        boolean waiting = streamBusy || (cancel.isEnabled() && devices.getChildCount() == 0);
+        progress.setVisibility(waiting ? View.VISIBLE : View.GONE);
     }
 
-    private Button button(LinearLayout parent, String title, Runnable action) {
-        Button button = new Button(this);
-        button.setText(title);
-        button.setOnClickListener(view -> action.run());
-        parent.addView(button);
-        return button;
+    private boolean hasNetworkName() {
+        if (ssid.length() != 0) {
+            ssidLayout.setError(null);
+            return true;
+        }
+        ssidLayout.setError("Enter the Wi-Fi network name");
+        ssid.requestFocus();
+        return false;
     }
 
     private void requestScan() {
-        if (ssid.length() == 0) {
-            ssid.setError("Enter the Wi-Fi network name");
-            return;
-        }
+        if (!hasNetworkName()) return;
         String[] permissions = Build.VERSION.SDK_INT >= 31
             ? new String[]{Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT}
             : new String[]{Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION};
@@ -202,25 +204,31 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
 
     private void beginScan() {
         if (streamBusy || stopPending || streamUrl != null) return;
+        WindowCompat.getInsetsController(getWindow(), ssid).hide(WindowInsetsCompat.Type.ime());
         cameraIp = null;
         stream.setEnabled(false);
         devices.removeAllViews();
         scan.setEnabled(false);
         cancel.setEnabled(true);
+        editingNetwork = false;
         status.setText("Looking for nearby YI cameras…");
+        updatePanels();
         provisioner.scan();
     }
 
     @Override public void onDevice(BluetoothDevice device, String name) {
         if (destroyed) return;
-        button(devices, name, () -> {
-            if (ssid.length() == 0) {
-                ssid.setError("Enter the Wi-Fi network name");
-                return;
-            }
+        MaterialButton choice = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        choice.setText(name);
+        devices.addView(choice);
+        status.setText("Select the camera to connect to Wi-Fi.");
+        updatePanels();
+        choice.setOnClickListener(v -> {
+            if (!hasNetworkName()) return;
             devices.removeAllViews();
             scan.setEnabled(false);
             status.setText("Waiting for the camera to join Wi-Fi. Confirm on the camera if prompted.");
+            updatePanels();
             provisioner.connect(device, ssid.getText().toString(), password.getText().toString());
             password.getText().clear();
         });
@@ -232,7 +240,9 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
         stream.setEnabled(true);
         scan.setEnabled(!streamBusy && !stopPending && streamUrl == null);
         cancel.setEnabled(false);
+        editingNetwork = false;
         status.setText("Camera joined Wi-Fi. Connect this phone to the same network, then start the RTSP preview.");
+        updatePanels();
     }
 
     @Override public void onError(String message) {
@@ -241,6 +251,7 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
         scan.setEnabled(!streamBusy && !stopPending && streamUrl == null);
         cancel.setEnabled(false);
         status.setText(message);
+        updatePanels();
     }
 
     private void toggleStream() {
@@ -253,6 +264,7 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
         copy.setEnabled(false);
         forget.setVisibility(View.GONE);
         status.setText(start ? "Starting the camera viewfinder…" : "Stopping the camera viewfinder…");
+        updatePanels();
         CAMERA_QUEUE.execute(() -> {
             try {
                 if (start) {
@@ -277,6 +289,7 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
                     scan.setEnabled(!needsStop);
                     copy.setEnabled(streamUrl != null);
                     forget.setVisibility(needsStop ? View.VISIBLE : View.GONE);
+                    updatePanels();
                     if (start && needsStop) {
                         status.setText("Could not confirm RTSP startup. The viewfinder may be running. Use Stop RTSP preview.");
                     } else if (start) {
@@ -302,6 +315,7 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
         stream.setText(url == null ? "Start RTSP preview" : "Stop RTSP preview");
         status.setText(url == null ? "RTSP preview stopped."
             : "Open this address in VLC or OBS on the same network.");
+        updatePanels();
     }
 
     private void stopActiveStream() throws Exception {
@@ -309,7 +323,7 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
     }
 
     private void confirmForgetPreview() {
-        new AlertDialog.Builder(this)
+        new MaterialAlertDialogBuilder(this)
             .setTitle("Forget pending preview?")
             .setMessage("Use this after you have turned the camera off. It clears the saved preview address.")
             .setNegativeButton("Cancel", null)
@@ -317,6 +331,7 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
                 streamBusy = true;
                 stream.setEnabled(false);
                 forget.setVisibility(View.GONE);
+                updatePanels();
                 CAMERA_QUEUE.execute(() -> {
                     try {
                         session.forget();
@@ -334,6 +349,7 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
                             stream.setEnabled(true);
                             forget.setVisibility(View.VISIBLE);
                             status.setText("Unable to clear the saved preview. Try again.");
+                            updatePanels();
                         });
                     }
                 });
