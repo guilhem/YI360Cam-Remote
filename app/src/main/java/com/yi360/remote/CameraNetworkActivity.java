@@ -2,11 +2,13 @@ package com.yi360.remote;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.bluetooth.BluetoothDevice;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
@@ -35,7 +37,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class CameraNetworkActivity extends Activity implements CameraWifiProvisioner.Listener {
-    private final ExecutorService cameraQueue = Executors.newSingleThreadExecutor();
+    private static final ExecutorService CAMERA_QUEUE = Executors.newSingleThreadExecutor();
+    private LanRtspSession session;
     private CameraWifiProvisioner provisioner;
     private LinearLayout devices;
     private EditText ssid;
@@ -44,6 +47,7 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
     private Button cancel;
     private Button stream;
     private Button copy;
+    private Button forget;
     private TextView status;
     private TextView address;
     private String cameraIp;
@@ -51,12 +55,24 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
     private boolean stopPending;
     private boolean streamBusy;
     private boolean destroyed;
-    // Accessed only by cameraQueue. A failed start may still have reached the camera.
-    private String activeHost;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         provisioner = new CameraWifiProvisioner(this, this);
+        SharedPreferences recovery = getSharedPreferences("lan_rtsp_preview", MODE_PRIVATE);
+        session = new LanRtspSession(new LanRtspSession.Store() {
+            @Override public String readHost() {
+                String host = recovery.getString("pending_host", null);
+                return host != null && CameraWifiProvisioner.isCameraIpv4(host) ? host : null;
+            }
+
+            @Override public boolean writeHost(String host) {
+                String previous = readHost();
+                if (recovery.edit().putString("pending_host", host).commit()) return true;
+                recovery.edit().putString("pending_host", previous).apply();
+                return false;
+            }
+        });
         ScrollView scroll = new ScrollView(this);
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
@@ -108,8 +124,28 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
             ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(clip);
         });
         copy.setEnabled(false);
-        if (state != null) {
-            String savedIp = state.getString("cameraIp");
+        forget = button(page, "Forget pending preview", this::confirmForgetPreview);
+        forget.setVisibility(View.GONE);
+        scan.setEnabled(false);
+        String savedIp = state == null ? null : state.getString("cameraIp");
+        CAMERA_QUEUE.execute(() -> {
+            String pendingHost = session.pendingHost();
+            runOnUiThread(() -> restoreStreamControls(pendingHost, savedIp));
+        });
+    }
+
+    private void restoreStreamControls(String pendingHost, String savedIp) {
+        if (destroyed) return;
+        if (pendingHost != null) {
+            cameraIp = pendingHost;
+            stopPending = true;
+            stream.setText("Stop RTSP preview");
+            stream.setEnabled(true);
+            forget.setVisibility(View.VISIBLE);
+            status.setText("A previous RTSP preview may still be running at " + pendingHost
+                + ". Rejoin the camera's Wi-Fi network to stop it.");
+        } else {
+            scan.setEnabled(true);
             if (savedIp != null && CameraWifiProvisioner.isCameraIpv4(savedIp)) {
                 cameraIp = savedIp;
                 stream.setEnabled(true);
@@ -215,37 +251,32 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
         stream.setEnabled(false);
         scan.setEnabled(false);
         copy.setEnabled(false);
+        forget.setVisibility(View.GONE);
         status.setText(start ? "Starting the camera viewfinder…" : "Stopping the camera viewfinder…");
-        cameraQueue.execute(() -> {
+        CAMERA_QUEUE.execute(() -> {
             try {
                 if (start) {
                     Network network = cameraNetwork(host);
-                    String url;
-                    try {
-                        url = PreviewActivator.enable(host, network.getSocketFactory());
-                    } catch (PreviewActivator.UnconfirmedStart failure) {
-                        activeHost = host;
-                        throw failure;
-                    }
-                    activeHost = host;
+                    String url = session.start(host,
+                        beforeStart -> PreviewActivator.enable(host, network.getSocketFactory(), beforeStart));
                     runOnUiThread(() -> showStream(url));
                 } else {
                     stopActiveStream();
                     runOnUiThread(() -> showStream(null));
                 }
             } catch (Exception failure) {
-                if (start) {
-                    try { stopActiveStream(); } catch (Exception ignored) { }
-                }
-                boolean needsStop = activeHost != null;
+                String pendingHost = session.pendingHost();
                 runOnUiThread(() -> {
                     if (destroyed) return;
+                    boolean needsStop = pendingHost != null;
+                    if (needsStop) cameraIp = pendingHost;
                     streamBusy = false;
                     stopPending = needsStop;
                     stream.setEnabled(true);
                     stream.setText(needsStop ? "Stop RTSP preview" : "Start RTSP preview");
                     scan.setEnabled(!needsStop);
                     copy.setEnabled(streamUrl != null);
+                    forget.setVisibility(needsStop ? View.VISIBLE : View.GONE);
                     if (start && needsStop) {
                         status.setText("Could not confirm RTSP startup. The viewfinder may be running. Use Stop RTSP preview.");
                     } else if (start) {
@@ -265,6 +296,7 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
         streamUrl = url;
         address.setText(url);
         copy.setEnabled(url != null);
+        forget.setVisibility(View.GONE);
         scan.setEnabled(url == null);
         stream.setEnabled(true);
         stream.setText(url == null ? "Start RTSP preview" : "Stop RTSP preview");
@@ -273,9 +305,39 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
     }
 
     private void stopActiveStream() throws Exception {
-        if (activeHost == null) return;
-        PreviewActivator.stop(activeHost, cameraNetwork(activeHost).getSocketFactory());
-        activeHost = null;
+        session.stop(host -> PreviewActivator.stop(host, cameraNetwork(host).getSocketFactory()));
+    }
+
+    private void confirmForgetPreview() {
+        new AlertDialog.Builder(this)
+            .setTitle("Forget pending preview?")
+            .setMessage("Use this after you have turned the camera off. It clears the saved preview address.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Forget", (dialog, button) -> {
+                streamBusy = true;
+                stream.setEnabled(false);
+                forget.setVisibility(View.GONE);
+                CAMERA_QUEUE.execute(() -> {
+                    try {
+                        session.forget();
+                        runOnUiThread(() -> {
+                            if (destroyed) return;
+                            cameraIp = null;
+                            showStream(null);
+                            stream.setEnabled(false);
+                            status.setText("Saved preview cleared. Find the camera to set up Wi-Fi again.");
+                        });
+                    } catch (IOException failure) {
+                        runOnUiThread(() -> {
+                            if (destroyed) return;
+                            streamBusy = false;
+                            stream.setEnabled(true);
+                            forget.setVisibility(View.VISIBLE);
+                            status.setText("Unable to clear the saved preview. Try again.");
+                        });
+                    }
+                });
+            }).show();
     }
 
     private Network cameraNetwork(String host) throws IOException {
@@ -302,11 +364,13 @@ public final class CameraNetworkActivity extends Activity implements CameraWifiP
 
     @Override protected void onDestroy() {
         destroyed = true;
-        cameraQueue.execute(() -> {
-            try { stopActiveStream(); } catch (Exception ignored) { }
+        boolean finishing = isFinishing();
+        CAMERA_QUEUE.execute(() -> {
+            if (finishing && session.startedHere()) {
+                try { stopActiveStream(); } catch (Exception ignored) { }
+            }
             runOnUiThread(provisioner::cancel);
         });
-        cameraQueue.shutdown();
         super.onDestroy();
     }
 }

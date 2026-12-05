@@ -19,10 +19,10 @@ public final class PreviewActivator {
     private static final String HOST = "192.168.42.1";
 
     public static String enable() throws Exception {
-        return enable(HOST, SocketFactory.getDefault());
+        return enable(HOST, SocketFactory.getDefault(), () -> {});
     }
 
-    static String enable(String host, SocketFactory sockets) throws Exception {
+    static String enable(String host, SocketFactory sockets, LanRtspSession.BeforeStart beforeStart) throws Exception {
         try (Socket socket = sockets.createSocket()) {
             socket.connect(new InetSocketAddress(host, 7878), 6000);
             socket.setSoTimeout(10000);
@@ -44,23 +44,18 @@ public final class PreviewActivator {
             enable.put("msg_id", 259);
             enable.put("token", token);
             enable.put("param", "none_force");
-            JSONObject answer;
-            try {
-                send(output, enable);
-                answer = readJson(input, 259);
-            } catch (Exception failure) {
-                throw new UnconfirmedStart(failure);
-            }
-            if (answer.optInt("rval", -1) != 0) {
-                throw new IOException("Camera refused preview: " + answer);
-            }
+            beforeStart.run();
+            send(output, enable);
+            JSONObject answer = readJson(input, 259);
+            int result = answer.getInt("rval");
+            if (result != 0) throw new StartRejected(result);
             return url;
         }
     }
 
-    static final class UnconfirmedStart extends IOException {
-        UnconfirmedStart(Exception cause) {
-            super("Camera did not acknowledge the viewfinder request", cause);
+    static final class StartRejected extends IOException {
+        StartRejected(int result) {
+            super("Camera refused preview (" + result + ")");
         }
     }
 
